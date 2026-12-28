@@ -4239,7 +4239,13 @@ async function nxVideoLock(key, fn) {
   try { return await next; } finally { if(nxVideoLocks.get(key)===next) nxVideoLocks.delete(key); }
 }
 async function nxVideoGet(env,key) { const raw=await env.CASHFLOW_KV.get(key); return raw?JSON.parse(raw):null; }
-async function nxVideoSave(env,j) { await env.CASHFLOW_KV.put(nxVideoKey(j.id),JSON.stringify(j),{expirationTtl: 604800}); }
+async function nxVideoSave(env,j) {
+  // KV limite les écritures sur une même clé à une par seconde.
+  const delay=Math.max(0,1100-(Date.now()-Number(j.lastSavedAt||0)));
+  if(delay)await new Promise(r=>setTimeout(r,delay));
+  j.lastSavedAt=Date.now();
+  await env.CASHFLOW_KV.put(nxVideoKey(j.id),JSON.stringify(j),{expirationTtl:604800});
+}
 function nxVideoErr(message,status=400) { const e=new Error(message);e.status=status;throw e; }
 async function nxVideoCatalog(env) {
   const r=await fetch('https://openrouter.ai/api/v1/videos/models',{headers:{Authorization:'Bearer '+studioImageOpenRouterKey(env)}});
@@ -4291,6 +4297,8 @@ async function nxVideoFail(env,j) {
 }
 async function nxVideoAdvance(env,j) {
   if(j.state!=='running')return;
+  let stage='Démarrage de la génération';
+  try {
   const key=studioImageOpenRouterKey(env), headers={Authorization:'Bearer '+key, 'Content-Type':'application/json'};
   const clip=j.clips.find(c=>!c.stored);
   if(!clip){j.state='render';await nxVideoSave(env,j);return;}
@@ -4303,11 +4311,13 @@ async function nxVideoAdvance(env,j) {
     try{const u=new URL(d.polling_url);if(u.protocol==='https:' && /(^|\.)openrouter\.ai$/.test(u.hostname))clip.pollingUrl=u.href;}catch(_){}
     await nxVideoSave(env,j);return;
   }
+  stage='Vérification de la génération';
   const r=await fetch(clip.pollingUrl||'https://openrouter.ai/api/v1/videos/'+encodeURIComponent(clip.id),{headers,redirect:'error'});
   if(!r.ok)return;
   const d=await r.json();
   if(['failed','cancelled','canceled','error','expired'].includes(d.status)){await nxVideoFail(env,j);return;}
   if(!['completed','succeeded'].includes(d.status))return;
+  stage='Récupération de la séquence';
   let u=d.unsigned_urls?.[0], signed=false;
   if(!u){u=d.urls?.[0];signed=true;}
   if(!u)return;
@@ -4320,10 +4330,20 @@ async function nxVideoAdvance(env,j) {
     v=await fetch(next.href,{redirect:'error'});
   }
   if(!v.ok||!v.body)return;
-  await nxVideoBucket(env).put('studio-video/'+j.id+'/clip-'+clip.index+'.mp4',v.body,{httpMetadata:{contentType:'video/mp4'}});
+  stage='Enregistrement de la séquence';
+  // R2 exige une taille connue pour les flux. Un téléchargement de séquence
+  // peut être chunked : écrire les octets plutôt que le flux distant.
+  const bytes=await v.arrayBuffer();
+  await nxVideoBucket(env).put('studio-video/'+j.id+'/clip-'+clip.index+'.mp4',bytes,{httpMetadata:{contentType:'video/mp4'}});
   clip.stored=true;clip.cost=Number(d.usage?.cost)||0;
   if(j.clips.every(c=>c.stored))j.state='render';
+  stage='Enregistrement de la progression';
   await nxVideoSave(env,j);
+  } catch(e) {
+    console.error('Studio vidéo - '+stage, {name:e.name,message:String(e.message||'').replace(/https?:\/\/\S+/g,'[url]').slice(0,180)});
+    if(e.status)throw e;
+    nxVideoErr(stage+' momentanément indisponible. Reprenez la même vidéo.',502);
+  }
 }
 function nxVideoPublic(j) {
   return {success:true,id:j.id,state:j.state,credits:j.credits,duration:j.duration,completed:j.clips?.filter(c=>c.stored).length||0,total:j.clips?.length||0,caption:j.caption,tier:j.tier,streamUid:j.streamUid||null,streamStatus:j.streamStatus||null,mediaUrl:j.state==='done'?j.finalUrl:null};
@@ -4358,7 +4378,7 @@ async function nxVideoRoute(request,env,path) {
     if(op==='upload'){
       const file=get('file');if(!file||typeof file.arrayBuffer!=='function'||! /^(image|video|audio)\//.test(file.type)||file.size>20*1024*1024)nxVideoErr('Média invalide (maximum 20 Mo).');
       const id=crypto.randomUUID(),key='studio-video/reference/'+id;
-      await nxVideoBucket(env).put(key,file.stream(),{httpMetadata:{contentType:file.type}});
+      await nxVideoBucket(env).put(key,await file.arrayBuffer(),{httpMetadata:{contentType:file.type}});
       await env.CASHFLOW_KV.put('studio_video_media:'+id,JSON.stringify({email,key,type:file.type.split('/')[0],expires:Date.now()+86400000}),{expirationTtl:86400});
       return json({success:true,id});
     }
@@ -4429,7 +4449,10 @@ async function nxVideoRoute(request,env,path) {
         if(j.state!=='render')nxVideoErr('Les séquences ne sont pas encore prêtes.');
         const file=get('file');if(!file||file.type!=='video/mp4'||file.size>95*1024*1024||file.size<12)nxVideoErr('Fichier MP4 invalide.');
         const k='studio-video/'+j.id+'/final.mp4';
-        await nxVideoBucket(env).put(k,file.stream(),{httpMetadata:{contentType:'video/mp4'}});
+        if(typeof FixedLengthStream!=='undefined'){
+          const fixed=new FixedLengthStream(file.size);
+          await Promise.all([file.stream().pipeTo(fixed.writable),nxVideoBucket(env).put(k,fixed.readable,{httpMetadata:{contentType:'video/mp4'}})]);
+        }else await nxVideoBucket(env).put(k,await file.arrayBuffer(),{httpMetadata:{contentType:'video/mp4'}});
         const capability=crypto.randomUUID();
         await env.CASHFLOW_KV.put('studio_video_media:'+capability,JSON.stringify({email,key:k,type:'video',expires:Date.now()+7*86400000}),{expirationTtl:604800});
         j.finalUrl=url.origin+'/api/video-seo/media?id='+capability;j.state='done';
@@ -4446,5 +4469,8 @@ async function nxVideoRoute(request,env,path) {
       }
       nxVideoErr('Action inconnue.',404);
     });
-  }catch(e){return json({error:e.status?e.message:'Service vidéo momentanément indisponible. Réessayez la même tâche.'},e.status||502);}
+  }catch(e){
+    if(!e.status)console.error('Studio vidéo - '+path,{name:e.name,message:String(e.message||'').replace(/https?:\/\/\S+/g,'[url]').slice(0,180)});
+    return json({error:e.status?e.message:'Service vidéo momentanément indisponible ('+path.split('/').pop()+'). Réessayez la même tâche.'},e.status||502);
+  }
 }

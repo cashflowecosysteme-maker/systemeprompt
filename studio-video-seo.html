@@ -440,6 +440,26 @@
       white-space: nowrap;
     }
 
+
+    .video-progress {border:1px solid rgba(167,139,250,.48);border-radius:16px;background:rgba(123,92,255,.12);padding:16px;margin:0 0 16px;text-align:left;}
+    .video-progress[hidden], #btn-resume[hidden] {display:none !important;}
+    .video-progress-head {display:flex;align-items:center;justify-content:space-between;gap:12px;color:#f1f0ff;font-size:15px;font-weight:750;}
+    .video-progress-detail {color:#b9b3d6;font-size:13px;line-height:1.5;margin:8px 0 12px;}
+    .video-progress-track {height:9px;border-radius:99px;background:rgba(167,139,250,.18);overflow:hidden;}
+    .video-progress-fill {height:100%;background:linear-gradient(90deg,#7B5CFF,#F4C842);border-radius:99px;width:0;transition:width .35s ease;}
+    .video-progress-track.indeterminate .video-progress-fill {width:36%;animation:video-progress-slide 1.6s ease-in-out infinite;}
+    @keyframes video-progress-slide {from{transform:translateX(-105%)}to{transform:translateX(285%)}}
+    .video-progress[data-state="error"] {border-color:rgba(248,113,113,.55);background:rgba(248,113,113,.08);}
+    .video-progress[data-state="error"] .video-progress-track {display:none;}
+    .video-progress[data-state="done"] {border-color:rgba(99,216,172,.55);}
+    .video-progress[data-state="done"] .video-progress-fill {background:#63d8ac;}
+    .status-pill[data-state="busy"] {border-color:#a78bfa;color:#e9ddff;background:rgba(123,92,255,.22);}
+    .status-pill[data-state="error"] {border-color:#f87171;color:#fecaca;background:rgba(248,113,113,.12);}
+    .video-preview-wait {width:100%;display:flex;align-items:center;flex-direction:column;gap:12px;color:#f1f0ff;}
+    .video-spinner {width:48px;height:48px;border:4px solid rgba(167,139,250,.2);border-top-color:#f4c842;border-radius:50%;animation:video-spinner-rotate .9s linear infinite;}
+    @keyframes video-spinner-rotate {to{transform:rotate(360deg)}}
+    @media(prefers-reduced-motion:reduce){.video-spinner,.video-progress-track.indeterminate .video-progress-fill{animation:none;}}
+
     .phone-frame {
       width: 100%;
       max-width: 280px;
@@ -702,7 +722,7 @@
           <button type="button" class="btn-primary" id="btn-generate" disabled onclick="generateVideoSeo()">
             🎬 Générer ma Vidéo SEO
           </button>
-          <button type="button" class="btn-secondary" onclick="resumeVideoSeo()">Reprendre ma vidéo</button>
+          <button type="button" class="btn-secondary" id="btn-resume" hidden onclick="resumeVideoSeo()">Reprendre ma vidéo</button>
           <p class="cost-note" id="cost-summary">Sélectionnez un modèle. Le coût final doit être confirmé avant toute génération.</p>
         </div>
 
@@ -713,6 +733,11 @@
             <span class="status-pill" id="render-status">Prêt</span>
           </div>
 
+          <div class="video-progress" id="video-progress" role="status" aria-live="polite" hidden>
+            <div class="video-progress-head"><span id="video-progress-title"></span><span id="video-progress-count"></span></div>
+            <p class="video-progress-detail" id="video-progress-detail"></p>
+            <div class="video-progress-track" id="video-progress-track" role="progressbar" aria-label="Progression de la création"><div class="video-progress-fill" id="video-progress-fill"></div></div>
+          </div>
           <div class="phone-frame" id="phone-frame">
             <div class="placeholder-icon">📱</div>
             <p class="placeholder-title">Votre vidéo apparaîtra ici</p>
@@ -857,7 +882,8 @@
         if (input.required && !(input.files && input.files.length)) missing.push({image:'une image',video:'une vidéo',audio:'un audio'}[type]);
       });
       byId('model-media-help').textContent = missing.length ? 'Ajoutez ' + missing.join(' et ') + ' pour ce modèle.' : '';
-      byId('btn-generate').disabled = videoBusy || !selectedVideoModel || !!missing.length;
+      byId('btn-generate').disabled = videoBusy || !!sessionStorage.getItem('nyxia_video_job') || !selectedVideoModel || !!missing.length;
+      byId('btn-resume').hidden=videoBusy || !sessionStorage.getItem('nyxia_video_job');
       return !missing.length;
     }
 
@@ -1032,6 +1058,10 @@
         byId('auth-gate').style.display = 'none';
         byId('app-content').style.display = 'block';
         loadVideoModels();
+        if(sessionStorage.getItem('nyxia_video_job')) {
+          videoStatus('Interrompue','Une vidéo est déjà en attente. Cliquez sur Reprendre ma vidéo pour poursuivre la même création, sans en commander une autre.');
+          updateMediaRequirement();
+        }
       } catch (_) {
         redirectToLogin();
       }
@@ -1049,7 +1079,38 @@
       if(!response.ok||!result.success)throw new Error(result.error||'Le service vidéo est indisponible.');
       return result;
     }
-    function videoStatus(message){byId('render-status').textContent=message;}
+    function videoStatus(message,detail,completed,total){
+      var pill=byId('render-status'),panel=byId('video-progress'),track=byId('video-progress-track'),fill=byId('video-progress-fill');
+      var idle=message==='Prêt',done=message==='Terminée',error=message==='Interrompue';
+      var state=idle?'idle':done?'done':error?'error':'busy';
+      pill.textContent=message;pill.dataset.state=state;panel.hidden=idle;panel.dataset.state=state;
+      byId('video-progress-title').textContent=message;
+      byId('video-progress-detail').textContent=detail||'';
+      var known=Number.isFinite(completed)&&Number.isFinite(total)&&total>0;
+      byId('video-progress-count').textContent=known?completed+'/'+total+(message==='Assemblage MP4'?' s':''):'';
+      track.classList.toggle('indeterminate',!known&&!done&&!error);
+      if(known||done){
+        var percent=done?100:Math.max(0,Math.min(100,100*completed/total));
+        fill.style.width=percent+'%';track.setAttribute('aria-valuenow',String(Math.round(percent)));
+      }else{fill.style.width='';track.removeAttribute('aria-valuenow');}
+      var btn=byId('btn-generate');btn.textContent=state==='busy'?'Création en cours…':'🎬 Générer ma Vidéo SEO';
+      if(state==='busy'&&message!=='Préparation'){
+        var frame=byId('phone-frame');var waiting=frame.querySelector('.video-preview-wait');
+        if(!waiting||!waiting.querySelector('.video-spinner')){
+          frame.replaceChildren();waiting=document.createElement('div');waiting.className='video-preview-wait';
+          var spinner=document.createElement('div');spinner.className='video-spinner';spinner.setAttribute('aria-hidden','true');
+          var title=document.createElement('strong');title.className='video-wait-title';
+          var subtitle=document.createElement('p');subtitle.className='placeholder-text';
+          waiting.append(spinner,title,subtitle);frame.append(waiting);
+        }
+        waiting.querySelector('.video-wait-title').textContent=message;
+        waiting.querySelector('.placeholder-text').textContent=detail||'';
+        byId('btn-download').disabled=true;
+      }else if(error){
+        var frame=byId('phone-frame');var waiting=frame.querySelector('.video-preview-wait');
+        if(waiting){waiting.querySelector('.video-spinner')?.remove();waiting.querySelector('.video-wait-title').textContent='Création interrompue';waiting.querySelector('.placeholder-text').textContent=detail||'';}
+      }
+    }
     async function videoCompose(blobs,job,voice,music,context){
       var mime=['video/mp4;codecs=avc1.42001f,mp4a.40.2','video/mp4'].find(function(t){return MediaRecorder.isTypeSupported(t);});
       if(!mime)throw new Error('Utilisez Chrome ou Edge récent pour assembler le MP4.');
@@ -1106,6 +1167,7 @@
               v.onended=function(){cancelAnimationFrame(frame);paint();resolve();};v.onerror=function(){cancelAnimationFrame(frame);reject(new Error('Lecture interrompue.'));};tick();
             });
             elapsed+=v.duration;
+            videoStatus('Assemblage MP4','Encodage des séquences dans le fichier final.',Math.min(job.duration,Math.floor(elapsed)),job.duration);
           }finally{v.pause();if(node)node.disconnect();URL.revokeObjectURL(src);}
         }
         recorder.stop();return await finish;
@@ -1119,25 +1181,25 @@
     async function videoContinue(job,voice,music,context){
       activeVideoJob=job.id;sessionStorage.setItem('nyxia_video_job',job.id);
       while(job.state==='running'){
-        videoStatus('Génération '+job.completed+'/'+job.total);
+        videoStatus('Génération en cours', 'Création de vos séquences vidéo. Laissez cette page ouverte. '+job.completed+' séquence(s) terminée(s) sur '+job.total+'.',job.completed,job.total);
         await new Promise(function(r){setTimeout(r,5000);});
         job=await videoApi('status',{id:job.id});
       }
       if(job.state==='failed'){sessionStorage.removeItem('nyxia_video_job');activeVideoJob='';await refreshCredits();throw new Error('La génération a échoué. Les crédits ont été restitués.');}
       if(job.state==='render'){
-        videoStatus('Assemblage MP4');
+        videoStatus('Assemblage MP4','Les séquences sont générées. Préparation de la vidéo finale.');
         var clips=[];
         for(var i=0;i<job.total;i++)clips.push(await videoApi('clip',{id:job.id,index:i},true));
         var rendered=await videoCompose(clips,job,voice,music,context);
         var form=new FormData();form.append('id',job.id);form.append('file',rendered,'video-seo.mp4');
-        videoStatus('Enregistrement');
+        videoStatus('Enregistrement','Stockage sécurisé de votre fichier MP4.');
         job=await videoApi('finish',form);
       }
       if(job.state!=='done'||!job.mediaUrl)throw new Error('La tâche est en attente. Utilisez Reprendre ma vidéo.');
       currentVideoUrl=job.mediaUrl;
       var player=document.createElement('video');player.src=currentVideoUrl;player.controls=true;player.playsInline=true;player.style.cssText='width:100%;height:100%;object-fit:contain;border-radius:inherit;';player.muted=job.tier==='standard';
       byId('phone-frame').replaceChildren(player);byId('btn-download').disabled=false;
-      videoStatus('Terminée');sessionStorage.removeItem('nyxia_video_job');activeVideoJob='';await refreshCredits();
+      videoStatus('Terminée','Votre vidéo est prête à être lue et téléchargée.');sessionStorage.removeItem('nyxia_video_job');activeVideoJob='';await refreshCredits();
       showToast('Votre vidéo est prête !');
       if(job.streamUid){
         (async function(){
@@ -1165,7 +1227,7 @@
       try{
         if(context)await context.resume();
         var voice=premium?byId('custom-voice').files[0]:null,music=premium?byId('custom-music').files[0]:null;
-        var refs={};videoStatus('Préparation');
+        var refs={};videoStatus('Préparation','Vérification des médias et calcul du coût.');
         for(var type of ['image','video','audio']){
           var input=byId('model-media-'+type);
           if(!input.disabled&&input.files[0]){
@@ -1178,21 +1240,22 @@
         if(!window.confirm('Créer cette vidéo de '+quote.duration+' secondes pour '+quote.credits+' crédits ?')){videoStatus('Prêt');return;}
         // Conserver l'identifiant AVANT la requête payante, pour reprendre sans nouvelle facture.
         activeVideoJob=quote.id;sessionStorage.setItem('nyxia_video_job',quote.id);
+        videoStatus('Lancement de la génération','Votre demande est envoyée au serveur.');
         var job=await videoApi('generate',{id:quote.id});await refreshCredits();
         await videoContinue(job,voice,music,context);
-      }catch(e){videoStatus('Interrompue');showToast(e.message,true);}
+      }catch(e){videoStatus('Interrompue',e.message+(sessionStorage.getItem('nyxia_video_job')?' Utilisez Reprendre ma vidéo.':''));showToast(e.message,true);}
       finally{videoBusy=false;updateMediaRequirement();if(context&&context.state!=='closed')await context.close();}
     }
     async function resumeVideoSeo(){
       if(videoBusy)return;
       var id=sessionStorage.getItem('nyxia_video_job');if(!id){showToast('Aucune vidéo en attente.');return;}
-      videoBusy=true;var context;
+      videoBusy=true;updateMediaRequirement();videoStatus('Reprise en cours','Vérification de votre tâche existante.');var context;
       try{
         context=new AudioContext();await context.resume();
         var job=await videoApi('status',{id:id});
-        if(job.state==='quote'){showToast('Confirmez de nouveau la création. Aucun lancement enregistré.',true);sessionStorage.removeItem('nyxia_video_job');return;}
+        if(job.state==='quote'){showToast('Confirmez de nouveau la création. Aucun lancement enregistré.',true);sessionStorage.removeItem('nyxia_video_job');videoStatus('Prêt');return;}
         await videoContinue(job,byId('custom-voice').files[0],byId('custom-music').files[0],context);
-      }catch(e){showToast(e.message,true);}
+      }catch(e){videoStatus('Interrompue',e.message+(sessionStorage.getItem('nyxia_video_job')?' Utilisez Reprendre ma vidéo.':''));showToast(e.message,true);}
       finally{videoBusy=false;if(context&&context.state!=='closed')await context.close();updateMediaRequirement();}
     }
 
