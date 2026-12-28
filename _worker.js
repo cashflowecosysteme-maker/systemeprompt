@@ -4270,7 +4270,7 @@ function nxVideoOptions(m) {
   const plans={0:[]};
   for(let n=1;n<=45;n++)for(const v of [...d].sort((a,b)=>b-a))if(plans[n-v]&&( !plans[n]||plans[n].length>plans[n-v].length+1))plans[n]=[...plans[n-v],v];
   // Les références vidéo/audio ne sont pas répétées sur plusieurs générations.
-  const lengths=Object.keys(plans).map(Number).filter(n=>n>0&&(d.includes(n)||(!p.requiredMedia.includes('audio')&&!p.requiredMedia.includes('video')&&n===45)));
+  const lengths=Object.keys(plans).map(Number).filter(n=>n>0&&(d.includes(n)||(!p.requiredMedia.includes('audio')&&!p.requiredMedia.includes('video'))));
   return {...p,resolutions:usable,durations:lengths,plans};
 }
 async function nxVideoWalletChange(env,j,refund=false) {
@@ -4365,8 +4365,13 @@ async function nxVideoRoute(request,env,path) {
     if(op==='quote'){
       const model=(await nxVideoCatalog(env)).find(m=>m.id===get('model')),p=model&&nxVideoOptions(model);
       if(!p)nxVideoErr('Ce modèle n’est plus disponible.');
-      const duration=Number(get('duration')),resolution=String(get('resolution'));
-      if(!p.durations.includes(duration)||!p.resolutions.includes(resolution))nxVideoErr('Durée ou résolution non disponible.');
+      // Le format commercial est fixe : vertical 9:16, au plus 45 secondes.
+      // Aucun réglage de durée ou de résolution n'est demandé au client.
+      const hasTimedReference=Boolean(get('refs')?.audio||get('refs')?.video);
+      const durations=hasTimedReference?p.durations.filter(n=>p.plans[n]?.length===1):p.durations;
+      if(!durations.length)nxVideoErr('Configuration indisponible.');
+      const duration=Math.max(...durations);
+      const resolution=p.resolutions.find(r=>r.toLowerCase()==='720p'||r==='720x1280')||p.resolutions[0];
       const refs=get('refs')||{},input_references=[],frame_images=[];
       for(const t of ['image','video','audio']){
         if(!refs[t]){if(p.requiredMedia.includes(t))nxVideoErr('Média requis manquant.');continue;}
