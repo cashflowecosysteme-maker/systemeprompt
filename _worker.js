@@ -2993,17 +2993,17 @@ async function handleJournal(request, env) {
 // par OpenRouter dans usage.cost; il n'est jamais affiché au client par cette interface.
 
 // ───────────── CRÉDITS STUDIO IMAGE ─────────────
-// V9 — Règles validées :
+// V10 — Portefeuille commun Studio Image et Studio Vidéo SEO :
 // - 1 crédit = 0,10 $ US de coût technique OpenRouter.
-// - Abonnement mensuel 69 $ CAD : +50 crédits après CHAQUE paiement réussi.
-// - Abonnement annuel 497 $ CAD : 600 crédits/an, versés 50 par mois pendant 12 mois.
+// - Abonnement mensuel 69 $ CAD : +100 crédits après CHAQUE paiement réussi.
+// - Abonnement annuel 497 $ CAD : 1 200 crédits/an, versés 100 par mois pendant 12 mois.
 // - Packs supplémentaires : 100 / 500 / 1000 crédits.
 // - Les crédits non utilisés restent dans le portefeuille et s'additionnent.
 const STUDIO_IMAGE_CREDIT_VALUE_USD = 0.10;
 const STUDIO_IMAGE_PACKS = Object.freeze({ '100': 100, '500': 500, '1000': 1000 });
-const STUDIO_IMAGE_MEMBERSHIP_CREDITS_PER_MONTH = 50;
+const STUDIO_IMAGE_MEMBERSHIP_CREDITS_PER_MONTH = 100;
 const STUDIO_IMAGE_ANNUAL_GRANT_MONTHS = 12;
-const STUDIO_IMAGE_WALLET_VERSION = 'studio-image-credits-v9';
+const STUDIO_IMAGE_WALLET_VERSION = 'studio-image-credits-v10';
 const SYSTEME_IO_IMAGE_WEBHOOK_URL_KEY = 'yKypkWEAA94oN3mU7DqjNZiSFY2XbytfdNtwJNYD99o';
 
 function studioImageCreditKey(email) {
@@ -3096,8 +3096,8 @@ function studioImageApplyAnnualCreditsDue(w, now = new Date()) {
   const total = STUDIO_IMAGE_ANNUAL_GRANT_MONTHS;
   let changed = false;
 
-  // Le premier bloc de 50 est donné au paiement. Les suivants sont dus
-  // aux anniversaires mensuels 1 à 11, soit 12 versements = 600 crédits/an.
+  // Le premier bloc de 100 est donné au paiement. Les suivants sont dus
+  // aux anniversaires mensuels 1 à 11, soit 12 versements = 1 200 crédits/an.
   while (granted < total) {
     const dueIso = studioImageAddMonthsISO(m.startedAt, granted);
     if (!dueIso) break;
@@ -3128,6 +3128,48 @@ function studioImageApplyAnnualCreditsDue(w, now = new Date()) {
   return changed;
 }
 
+// Passage V9 -> V10 : compléter uniquement le versement du cycle en cours
+// réellement enregistré à 50 crédits. Ne jamais réinitialiser le solde,
+// recréditer les anciens mois, ou accorder une recharge à un compte sans abonnement.
+function studioImageApplyV10CurrentCycleTopUp(w, now = new Date()) {
+  const m = w.membership || studioImageEmptyMembership();
+  if (!m.active) return false;
+  const nowMs = now.getTime();
+  let grant = null;
+  let cycleStart = null;
+  let cycleEnd = null;
+  if (m.plan === 'monthly' && m.lastPaymentAt && m.lastPaymentEventId) {
+    cycleStart = m.lastPaymentAt;
+    cycleEnd = studioImageAddMonthsISO(cycleStart, 1);
+    grant = w.ledger.find(e => e.type === 'membership_monthly_payment_grant' && e.eventId === m.lastPaymentEventId);
+  } else if (m.plan === 'annual' && m.startedAt && Number(m.annualMonthsGranted) > 0) {
+    const month = Math.min(STUDIO_IMAGE_ANNUAL_GRANT_MONTHS, Number(m.annualMonthsGranted));
+    cycleStart = studioImageAddMonthsISO(m.startedAt, month - 1);
+    cycleEnd = studioImageAddMonthsISO(m.startedAt, month);
+    grant = w.ledger.find(e => e.type === 'membership_annual_monthly_grant' &&
+      Number(e.monthNumber) === month &&
+      (e.dueAt === cycleStart || (month === 1 && m.lastPaymentEventId && e.eventId === m.lastPaymentEventId)));
+  }
+  if (!grant || Number(grant.credits) !== 50 || !cycleStart || !cycleEnd) return false;
+  const startMs = new Date(cycleStart).getTime();
+  const endMs = new Date(cycleEnd).getTime();
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || nowMs < startMs || nowMs >= endMs) return false;
+  const qty = STUDIO_IMAGE_MEMBERSHIP_CREDITS_PER_MONTH - Number(grant.credits);
+  w.balance += qty;
+  w.lifetimeAdded += qty;
+  w.ledger.unshift({
+    type: 'membership_v10_current_cycle_topup',
+    plan: m.plan,
+    credits: qty,
+    eventId: grant.eventId || null,
+    cycleStart,
+    balanceAfter: w.balance,
+    note: 'Passage du forfait commun à 100 crédits · complément du cycle en cours',
+    at: now.toISOString()
+  });
+  return true;
+}
+
 async function studioImageReadWallet(env, email) {
   const key = studioImageCreditKey(email);
   let rawWallet = null;
@@ -3137,8 +3179,10 @@ async function studioImageReadWallet(env, email) {
   } catch (_) {}
 
   let w = studioImageNormalizeWallet(rawWallet);
+  const priorVersion = w.walletVersion;
   let changed = studioImageApplyV9Migration(w);
   if (studioImageApplyAnnualCreditsDue(w)) changed = true;
+  if (priorVersion !== STUDIO_IMAGE_WALLET_VERSION && studioImageApplyV10CurrentCycleTopUp(w)) changed = true;
 
   if (changed) return await studioImageWriteWallet(env, email, w);
   return w;
@@ -3201,7 +3245,7 @@ async function studioImageGrantMonthlyMembershipPayment(env, email, paymentAt, e
     credits: STUDIO_IMAGE_MEMBERSHIP_CREDITS_PER_MONTH,
     balanceAfter: w.balance,
     eventId: eventId || null,
-    note: 'Paiement mensuel Studio Prompt · 50 crédits',
+    note: 'Paiement mensuel Studio Prompt · 100 crédits',
     at: new Date().toISOString()
   });
   return await studioImageWriteWallet(env, email, w);
@@ -3395,6 +3439,12 @@ function studioImageSystemePackFromPlan(plan, env) {
 
   const label = `${plan?.name || ''} ${plan?.innerName || ''} ${plan?.inner_name || ''}`
     .normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  // Un abonnement renommé « 100 crédits par mois » ne doit pas être
+  // confondu avec le pack ponctuel de 100 crédits. Les IDs de pack ci-dessus
+  // restent prioritaires, et les prix/IDs Systeme.io existants sont conservés.
+  const membershipIds = [env.SYSTEME_IO_STUDIO_MONTHLY_PLAN_ID, env.SYSTEME_IO_STUDIO_ANNUAL_PLAN_ID]
+    .map(value => String(value || '').trim()).filter(Boolean);
+  if ((id && membershipIds.includes(id)) || /(annuel|annual|12\s*mois|mensuel|monthly|par\s*mois)/i.test(label)) return '';
   const compactLabel = label.replace(/[\s\u00a0.,']/g, '');
   if (/1000/.test(compactLabel) && /credit/.test(label)) return '1000';
   if (/500/.test(compactLabel) && /credit/.test(label)) return '500';
@@ -3704,7 +3754,7 @@ async function handleStudioImageGenerate(request, env) {
   }
 
   // V9 : tous les droits d'usage sont des crédits dans un seul portefeuille.
-  // Les 50 crédits mensuels/annuels et les packs achetés s'additionnent.
+  // Les 100 crédits mensuels/annuels et les packs achetés s'additionnent.
   const usageReservation = await studioImageReserveUsage(env, session.email);
   if (!usageReservation.ok) {
     return json({ error: 'Tu n’as plus de crédits Studio Prompt Image.', code: 'NO_IMAGE_CREDITS' }, 402);
