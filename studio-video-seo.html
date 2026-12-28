@@ -575,7 +575,7 @@
       <div class="topbar-actions">
         <span class="pill-credits" id="credits-badge">✦ 100 crédits</span>
         <button type="button" class="btn-nav btn-recharge" onclick="openTab('packs')">+ Recharger</button>
-        <a href="/dashbord.html" class="btn-nav">← Retour au Dashboard</a>
+        <a href="/dashbord.html" class="btn-nav" id="dashboard-return" onclick="return returnToDashboard()">← Retour au Dashboard</a>
       </div>
     </header>
 
@@ -810,6 +810,26 @@
       byId('credits-badge').textContent = '✦ ' + currentCredits + ' crédits';
     }
 
+    function returnToDashboard() {
+      try {
+        if (window.parent !== window && typeof window.parent.returnFromVideoStudio === 'function') {
+          window.parent.returnFromVideoStudio();
+          return false;
+        }
+      } catch (_) {}
+      return true;
+    }
+
+    function redirectToLogin() {
+      try {
+        if (window.top !== window) {
+          window.top.location.href = '/login.html';
+          return;
+        }
+      } catch (_) {}
+      window.location.href = '/login.html';
+    }
+
     function getStoredToken() {
       try {
         var fromUrl = new URLSearchParams(location.search).get('t');
@@ -817,7 +837,11 @@
           sessionStorage.setItem('nyxia_token', fromUrl);
           return fromUrl;
         }
-        return sessionStorage.getItem('nyxia_token') || localStorage.getItem('nyxia_token') || '';
+        var token = sessionStorage.getItem('nyxia_token') || localStorage.getItem('nyxia_token') || '';
+        if (!token && window.parent !== window) {
+          try { token = window.parent.sessionStorage.getItem('nyxia_token') || ''; } catch (_) {}
+        }
+        return token;
       } catch (_) {
         return '';
       }
@@ -826,7 +850,7 @@
     async function verifySession() {
       sessionToken = getStoredToken();
       if (!sessionToken) {
-        window.location.href = '/login.html';
+        redirectToLogin();
         return;
       }
 
@@ -838,7 +862,7 @@
         });
         var data = await res.json();
         if (!data || !data.valid) {
-          window.location.href = '/login.html';
+          redirectToLogin();
           return;
         }
         if (typeof data.credits === 'number') {
@@ -849,7 +873,7 @@
         byId('auth-gate').style.display = 'none';
         byId('app-content').style.display = 'block';
       } catch (_) {
-        window.location.href = '/login.html';
+        redirectToLogin();
       }
     }
 

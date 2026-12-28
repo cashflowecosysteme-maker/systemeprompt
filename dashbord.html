@@ -330,6 +330,9 @@
         <div class="nav-item" id="nav-studio-image" onclick="showPanel('studio-image')">
           <span class="nav-icon">🎨</span> Studio Prompt Image <span class="nav-arrow">›</span>
         </div>
+        <div class="nav-item" id="nav-studio-video-seo" onclick="showPanel('studio-video-seo')">
+          <span class="nav-icon">🎬</span> Studio Vidéo SEO <span class="nav-arrow">›</span>
+        </div>
         <div class="nav-item" id="nav-journal" onclick="showPanel('journal')">
           <span class="nav-icon">📓</span> Mon Journal <span class="nav-arrow">›</span>
         </div>
@@ -393,6 +396,13 @@
       <div class="panel" id="panel-studio-image" style="flex-direction:column">
         <div style="flex:1;overflow:hidden;position:relative">
           <iframe id="studio-image-iframe" src="/studio-image-client.html" style="width:100%;height:100%;border:none;display:block" title="Studio Prompt Image"></iframe>
+        </div>
+      </div>
+
+      <!-- Panel Studio Vidéo SEO -->
+      <div class="panel" id="panel-studio-video-seo" style="flex-direction:column">
+        <div style="flex:1;overflow:hidden;position:relative">
+          <iframe id="studio-video-seo-iframe" src="about:blank" style="width:100%;height:100%;border:none;display:block" title="Studio Vidéo SEO"></iframe>
         </div>
       </div>
 
@@ -647,6 +657,8 @@
         iframe.src = base
       }
     }
+    var videoReturnPanel = 'chat'
+    function returnFromVideoStudio() { showPanel(videoReturnPanel) }
     function showPanel(name) {
       if (name === 'parcours') {
         var frame = document.getElementById('parcours-iframe')
@@ -661,6 +673,12 @@
         if (mediaFrame && mediaFrame.getAttribute('src') === 'about:blank') mediaFrame.src = '/media.html';
       }
       if (name === 'studio') { try { refreshStudioFrame() } catch (e) {} }
+      if (name === 'studio-video-seo') {
+        var previousPanel = document.querySelector('.panel.active')
+        if (previousPanel && previousPanel.id !== 'panel-studio-video-seo') videoReturnPanel = previousPanel.id.replace(/^panel-/, '')
+        var videoFrame = document.getElementById('studio-video-seo-iframe')
+        if (videoFrame && videoFrame.getAttribute('src') === 'about:blank') videoFrame.src = '/studio-video-seo.html'
+      }
       if (name === 'formations') {
         try {
           var ff = document.getElementById('formations-iframe')
