@@ -596,27 +596,36 @@
       <div class="grid-main">
         <div class="card">
           <h2>Configuration de la Vidéo SEO</h2>
-          <p class="card-sub">Choisissez votre formule (format vertical 9:16 — durée 45 secondes), puis décrivez votre offre locale.</p>
+          <p class="card-sub">Choisissez votre modèle vidéo Standard ou Premium (format vertical 9:16 — durée 45 secondes), puis décrivez votre offre locale.</p>
 
-          <!-- Choix clair Standard / Premium -->
-          <div class="plan-grid" role="radiogroup" aria-label="Formule vidéo">
-            <button type="button" class="plan-card selected" id="plan-standard" onclick="selectPlan('standard')">
+          <div class="field">
+            <label for="video-model">Modèle de génération vidéo</label>
+            <select id="video-model" disabled onchange="selectVideoModel()">
+              <option value="">Chargement des modèles…</option>
+            </select>
+            <p class="cost-note" id="model-detail" aria-live="polite">Le modèle choisi détermine la catégorie Standard ou Premium.</p>
+            <button type="button" class="btn-secondary" id="retry-models" style="display:none" onclick="loadVideoModels()">Actualiser la liste des modèles</button>
+          </div>
+
+          <!-- Les catégories sont déterminées par le modèle sélectionné. -->
+          <div class="plan-grid" aria-label="Catégories vidéo">
+            <div class="plan-card" id="plan-standard" style="cursor:default">
               <div class="plan-head">
                 <span class="plan-title">Standard (muette)</span>
-                <span class="plan-badge plan-badge-std">33 crédits</span>
+                <span class="plan-badge plan-badge-std">Dès 33 crédits</span>
               </div>
               <ul class="plan-list">
                 <li>Vidéo verticale 45 secondes</li>
                 <li>Sous-titres dynamiques intégrés</li>
-                <li>Idéal pour 3 vidéos avec 100 crédits</li>
-                <li>Option pour importer votre audio</li>
+                <li>3 vidéos avec 100 crédits au tarif de base</li>
+                <li>Sans son, musique ni voix-off</li>
               </ul>
-            </button>
+            </div>
 
-            <button type="button" class="plan-card" id="plan-premium" onclick="selectPlan('premium')">
+            <div class="plan-card" id="plan-premium" style="cursor:default">
               <div class="plan-head">
                 <span class="plan-title">Premium (clé en main)</span>
-                <span class="plan-badge">100 crédits</span>
+                <span class="plan-badge">Dès 100 crédits</span>
               </div>
               <ul class="plan-list">
                 <li>Vidéo verticale 45 secondes</li>
@@ -624,7 +633,7 @@
                 <li>Voix-off IA en français incluse</li>
                 <li>Musique de fond intégrée</li>
               </ul>
-            </button>
+            </div>
           </div>
 
           <div class="field">
@@ -654,7 +663,7 @@
           </div>
 
           <!-- Options audio facultatives (fermées par défaut) -->
-          <details class="audio-options">
+          <details class="audio-options" id="premium-audio" hidden style="display:none">
             <summary>
               <span>🎵 Options audio avancées (facultatif)</span>
               <span>▾</span>
@@ -671,10 +680,10 @@
             </div>
           </details>
 
-          <button type="button" class="btn-primary" id="btn-generate" onclick="generateVideoSeo()">
+          <button type="button" class="btn-primary" id="btn-generate" disabled onclick="generateVideoSeo()">
             🎬 Générer ma Vidéo SEO (45 s)
           </button>
-          <p class="cost-note" id="cost-summary">Formule sélectionnée : <strong>Standard (muette) — 33 crédits</strong></p>
+          <p class="cost-note" id="cost-summary">Sélectionnez un modèle. Le coût final doit être confirmé avant toute génération.</p>
         </div>
 
         <!-- Aperçu 9:16 -->
@@ -771,9 +780,10 @@
 
   <script src="/js/starry-bg.js" defer></script>
   <script>
-    var selectedPlan = 'standard';
-    var planCosts = { standard: 33, premium: 100 };
-    var currentCredits = null;
+    var selectedPlan = null;
+    var selectedVideoModel = null;
+    var videoModels = [];
+        var currentCredits = null;
     var creditPurchaseUrl = 'https://www.universnyxia.top/vip/imagescredits';
     var sessionToken = '';
     var currentVideoUrl = '';
@@ -796,15 +806,74 @@
       });
     }
 
-    function selectPlan(plan) {
-      selectedPlan = plan;
-      byId('plan-standard').classList.toggle('selected', plan === 'standard');
-      byId('plan-premium').classList.toggle('selected', plan === 'premium');
+    function selectVideoModel() {
+      var id = byId('video-model').value;
+      selectedVideoModel = videoModels.find(function(m) { return m.id === id && !m.incompatible; }) || null;
+      selectedPlan = selectedVideoModel ? selectedVideoModel.tier : null;
+      byId('plan-standard').classList.toggle('selected', selectedPlan === 'standard');
+      byId('plan-premium').classList.toggle('selected', selectedPlan === 'premium');
+      byId('btn-generate').disabled = !selectedVideoModel;
+      var audioOptions = byId('premium-audio');
+      audioOptions.hidden = selectedPlan !== 'premium';
+      audioOptions.style.display = selectedPlan === 'premium' ? '' : 'none';
+      if (selectedPlan !== 'premium') {
+        audioOptions.open = false;
+        byId('custom-voice').value = '';
+        byId('custom-music').value = '';
+      }
+      if (!selectedVideoModel) {
+        byId('model-detail').textContent = 'Le modèle choisi détermine la catégorie Standard ou Premium.';
+        byId('cost-summary').textContent = 'Sélectionnez un modèle. Le coût final doit être confirmé avant toute génération.';
+        return;
+      }
+      var m = selectedVideoModel;
+      var tier = m.tier === 'standard' ? 'Standard' : 'Premium';
+      var details = [tier + ' · dès ' + m.baseCredits + ' crédits', tier === 'Standard' ? 'Sans son ni voix' : 'Voix-off et musique'];
+      if (Array.isArray(m.durations) && m.durations.length) details.push('Clips : ' + m.durations.filter(function(n) { return n > 0; }).join(', ') + ' s');
+      if (Array.isArray(m.resolutions) && m.resolutions.length) details.push(m.resolutions.join(', '));
+      if (!m.pricingVerified) details.push('Tarif du modèle à vérifier');
+      byId('model-detail').textContent = details.join(' · ');
+      byId('cost-summary').textContent = m.name + ' — ' + tier + ' · tarif de base ' + m.baseCredits + ' crédits. Montant final et éventuel supplément à confirmer avant génération.';
+    }
 
-      var label = plan === 'premium'
-        ? 'Premium (clé en main — voix-off IA + musique) — 100 crédits'
-        : 'Standard (muette) — 33 crédits';
-      byId('cost-summary').innerHTML = 'Formule sélectionnée : <strong>' + label + '</strong>';
+    async function loadVideoModels() {
+      var select = byId('video-model');
+      var previous = select.value;
+      select.disabled = true;
+      byId('retry-models').style.display = 'none';
+      select.replaceChildren(new Option('Chargement des modèles…', ''));
+      videoModels = [];
+      selectVideoModel();
+      try {
+        var res = await fetch('/api/video-seo/models', {
+          method: 'POST', headers: {'Content-Type':'application/json'},
+          body: JSON.stringify({token: sessionToken})
+        });
+        var data = await res.json();
+        if (!res.ok || !data.success || !Array.isArray(data.models) || !data.models.length) throw new Error(data.error || 'Catalogue vide');
+        videoModels = data.models;
+        select.replaceChildren(new Option('Choisir un modèle vidéo…', ''));
+        ['standard','premium'].forEach(function(tier) {
+          var group = document.createElement('optgroup');
+          group.label = tier === 'standard' ? 'Standard — dès 33 crédits' : 'Premium — dès 100 crédits';
+          videoModels.filter(function(m) { return m.tier === tier; }).forEach(function(m) {
+            var label = m.name + ' — ' + (tier === 'standard' ? 'Standard' : 'Premium');
+            if (m.incompatible) label += ' (' + m.incompatible + ')';
+            else if (!m.pricingVerified) label += ' (tarif à vérifier)';
+            var opt = new Option(label, m.id);
+            opt.disabled = !!m.incompatible;
+            group.appendChild(opt);
+          });
+          if (group.children.length) select.appendChild(group);
+        });
+        select.disabled = false;
+        if (videoModels.some(function(m) { return m.id === previous && !m.incompatible; })) select.value = previous;
+        selectVideoModel();
+      } catch (err) {
+        select.replaceChildren(new Option('Catalogue indisponible', ''));
+        byId('model-detail').textContent = err.message || 'Impossible de charger les modèles.';
+        byId('retry-models').style.display = 'inline-flex';
+      }
     }
 
     function updateCreditsUi() {
@@ -902,79 +971,26 @@
         loadSavedAdn();
         byId('auth-gate').style.display = 'none';
         byId('app-content').style.display = 'block';
+        loadVideoModels();
       } catch (_) {
         redirectToLogin();
       }
     }
 
     async function generateVideoSeo() {
+      if (!selectedVideoModel) {
+        showToast('Choisissez d’abord un modèle vidéo.', true);
+        return;
+      }
       var topic = byId('seo-topic').value.trim();
       var city = byId('seo-city').value.trim();
-      var tone = byId('seo-tone').value;
-      var cta = byId('seo-cta').value.trim();
-      var cost = planCosts[selectedPlan];
-
       if (!topic || !city) {
         showToast('Veuillez indiquer le sujet et la ville ciblée.', true);
         return;
       }
-      if (currentCredits === null && !(await refreshCredits())) {
-        showToast('Impossible de vérifier le solde de crédits. Veuillez réessayer.', true);
-        return;
-      }
-      if (currentCredits < cost) {
-        showToast('Solde insuffisant pour cette formule. Rechargez vos crédits pour continuer.', true);
-        openTab('packs');
-        return;
-      }
-
-      var btn = byId('btn-generate');
-      btn.disabled = true;
-      btn.textContent = 'Génération en cours…';
-      byId('render-status').textContent = 'En préparation';
-
-      try {
-        var res = await fetch('/api/video-seo/generate', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': 'Bearer ' + sessionToken
-          },
-          body: JSON.stringify({
-            token: sessionToken,
-            mode: selectedPlan,
-            duration: 45,
-            topic: topic,
-            city: city,
-            tone: tone,
-            cta: cta
-          })
-        });
-
-        var data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Une erreur est survenue lors de la génération.');
-
-        if (typeof data.remainingCredits === 'number') {
-          currentCredits = data.remainingCredits;
-        } else {
-          await refreshCredits();
-        }
-        updateCreditsUi();
-
-        if (data.videoUrl) {
-          currentVideoUrl = data.videoUrl;
-          byId('phone-frame').innerHTML = '<video src="' + data.videoUrl + '" controls playsinline></video>';
-          byId('btn-download').disabled = false;
-        }
-        byId('render-status').textContent = 'Prêt';
-        showToast('Votre Vidéo SEO de 45 secondes est prête !');
-      } catch (err) {
-        byId('render-status').textContent = 'À réessayer';
-        showToast(err.message || 'Impossible de contacter le service vidéo pour le moment.', true);
-      } finally {
-        btn.disabled = false;
-        btn.textContent = '🎬 Générer ma Vidéo SEO (45 s)';
-      }
+      // Le calcul de coût et la génération 45 s ne sont pas raccordés au Worker
+      // fourni. Aucun modèle n'est soumis ni débité avant un devis serveur validé.
+      showToast('Calcul préalable et génération vidéo en attente de raccordement. Aucun crédit débité.', true);
     }
 
     function downloadCurrentVideo() {

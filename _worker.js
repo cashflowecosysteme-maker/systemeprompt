@@ -548,6 +548,7 @@ const nxOriginalWorker = {
       if (path === '/api/password/change' && request.method === 'POST') return await handleStudioPasswordChange(request, env);
       if (path === '/api/chat' && request.method === 'POST') return await handleChat(request, env);
       if (path === '/api/studio-chat' && request.method === 'POST') return await handleStudioChat(request, env);
+      if (path === '/api/video-seo/models' && request.method === 'POST') return await handleStudioVideoModels(request, env);
       if (path === '/api/studio-image/generate' && request.method === 'POST') return await handleStudioImageGenerate(request, env);
       if (path === '/api/studio-image/history' && request.method === 'POST') return await handleStudioImageHistory(request, env);
       if (path === '/api/studio-image/file' && request.method === 'GET') return await handleStudioImageFile(request, env, url);
@@ -3581,6 +3582,62 @@ async function handleStudioImageCreditWebhook(request, env) {
   }));
 
   return json({ success: true, event: eventType, creditsAdded, balance: Math.max(0, Math.floor(w.balance)) });
+}
+
+// Catalogue vidéo OpenRouter : aucune génération ni débit lors de la consultation.
+// Le classement Standard est prudent : uniquement un tarif muet par seconde
+// explicite et compatible avec le budget technique de 33 crédits pour 45 s.
+// Les autres modèles sont Premium; si le tarif n'est pas vérifiable, le prix
+// final reste à calculer. Les SKU internes et la clé API ne sortent jamais du Worker.
+function studioVideoPublicModel(m) {
+  const id = String(m?.id || '').trim();
+  if (!id) return null;
+  const video = (Array.isArray(m.output_modalities) ? m.output_modalities : []).find(x => x?.type === 'video');
+  const params = video?.supported_parameters || {};
+  const arr = (a, b) => Array.isArray(a) ? a : (Array.isArray(b) ? b : null);
+  const durations = arr(m.supported_durations, params.duration?.values);
+  const resolutions = arr(m.supported_resolutions, params.resolution?.values);
+  const ratios = arr(m.supported_aspect_ratios, params.aspect_ratio?.values);
+  const requirements = arr(m.required_input_modalities, null);
+  const tasks = arr(m.supported_tasks, null);
+  let incompatibility = '';
+  if (ratios && !ratios.includes('9:16')) incompatibility = 'Format 9:16 non proposé';
+  else if (requirements && requirements.some(x => x !== 'text')) incompatibility = 'Média de référence requis';
+  else if (tasks && !tasks.includes('generate')) incompatibility = 'Ne génère pas de vidéo à partir du texte';
+  const sku = m.pricing_skus || {};
+  const raw = sku.duration_seconds_without_audio ?? (m.generate_audio === false ? sku.duration_seconds : undefined);
+  const muteRate = typeof raw === 'string' || typeof raw === 'number' ? Number(raw) : NaN;
+  const mutePriceKnown = Number.isFinite(muteRate) && muteRate >= 0;
+  // Les SKU par token/image/vidéo ne sont jamais interprétés comme des tarifs par seconde.
+  const standard = mutePriceKnown && muteRate * 45 <= 33 * STUDIO_IMAGE_CREDIT_VALUE_USD + 1e-9;
+  return {
+    id, name: String(m.name || id), tier: standard ? 'standard' : 'premium',
+    baseCredits: standard ? 33 : 100,
+    pricingVerified: mutePriceKnown,
+    durations, resolutions, ratios, incompatible: incompatibility,
+    audio: m.generate_audio === true || params.generate_audio?.type === 'boolean'
+  };
+}
+
+async function handleStudioVideoModels(request, env) {
+  let body = {};
+  try { body = await request.json(); } catch (_) {}
+  const token = studioImageExtractToken(request, body);
+  const session = await getSessionOrNull(token, env);
+  if (!session || !session.email) return json({ error: 'Session expirée.' }, 401);
+  const apiKey = studioImageOpenRouterKey(env);
+  if (!apiKey) return json({ error: 'OpenRouter non configuré.' }, 503);
+  try {
+    const upstream = await fetch('https://openrouter.ai/api/v1/videos/models', {
+      headers: { Authorization: 'Bearer ' + apiKey, Accept: 'application/json' }
+    });
+    if (!upstream.ok) return json({ error: 'Catalogue vidéo OpenRouter indisponible.' }, 502);
+    const result = await upstream.json();
+    if (!Array.isArray(result.data)) return json({ error: 'Catalogue vidéo invalide.' }, 502);
+    const models = result.data.map(studioVideoPublicModel).filter(Boolean)
+      .sort((a,b) => a.name.localeCompare(b.name));
+    return json({ success: true, models });
+  } catch (_) { return json({ error: 'Impossible de joindre OpenRouter.' }, 502); }
 }
 
 function studioImageOpenRouterKey(env) {
