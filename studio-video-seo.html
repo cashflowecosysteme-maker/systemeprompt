@@ -573,7 +573,7 @@
       </div>
 
       <div class="topbar-actions">
-        <span class="pill-credits" id="credits-badge">✦ 100 crédits</span>
+        <span class="pill-credits" id="credits-badge">✦ Chargement…</span>
         <button type="button" class="btn-nav btn-recharge" onclick="openTab('packs')">+ Recharger</button>
         <a href="/dashbord.html" class="btn-nav" id="dashboard-return" onclick="return returnToDashboard()">← Retour au Dashboard</a>
       </div>
@@ -746,21 +746,21 @@
             <span>Pack Découverte</span>
             <strong>100 crédits</strong>
             <span>39 $ CAD</span>
-            <button type="button" class="btn-gold" onclick="showToast('Redirection vers la page de recharge…')">Choisir ce pack</button>
+            <button type="button" class="btn-gold" onclick="openCreditPurchase()">Choisir ce pack</button>
           </div>
 
           <div class="pack-card" style="border-color: rgba(233, 196, 106, 0.45);">
             <span>Pack Populaire</span>
             <strong>500 crédits</strong>
             <span>169 $ CAD</span>
-            <button type="button" class="btn-gold" onclick="showToast('Redirection vers la page de recharge…')">Choisir ce pack</button>
+            <button type="button" class="btn-gold" onclick="openCreditPurchase()">Choisir ce pack</button>
           </div>
 
           <div class="pack-card">
             <span>Pack Croissance</span>
             <strong>1 000 crédits</strong>
             <span>299 $ CAD</span>
-            <button type="button" class="btn-gold" onclick="showToast('Redirection vers la page de recharge…')">Choisir ce pack</button>
+            <button type="button" class="btn-gold" onclick="openCreditPurchase()">Choisir ce pack</button>
           </div>
         </div>
       </div>
@@ -773,7 +773,8 @@
   <script>
     var selectedPlan = 'standard';
     var planCosts = { standard: 33, premium: 100 };
-    var currentCredits = 100;
+    var currentCredits = null;
+    var creditPurchaseUrl = 'https://www.universnyxia.top/vip/imagescredits';
     var sessionToken = '';
     var currentVideoUrl = '';
 
@@ -807,8 +808,40 @@
     }
 
     function updateCreditsUi() {
-      byId('credits-badge').textContent = '✦ ' + currentCredits + ' crédits';
+      byId('credits-badge').textContent = currentCredits === null ? '✦ Solde indisponible' : '✦ ' + currentCredits + ' crédits';
     }
+
+    function openCreditPurchase() {
+      window.open(creditPurchaseUrl, '_blank', 'noopener,noreferrer');
+    }
+
+    async function refreshCredits() {
+      if (!sessionToken) return false;
+      try {
+        var res = await fetch('/api/studio-image/credits', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: sessionToken })
+        });
+        var data = await res.json();
+        if (!res.ok || !data.success || typeof data.credits !== 'number') throw new Error('Solde indisponible');
+        currentCredits = data.credits;
+        if (typeof data.purchaseUrl === 'string' && /^https:\/\//i.test(data.purchaseUrl)) {
+          creditPurchaseUrl = data.purchaseUrl;
+        }
+        updateCreditsUi();
+        return true;
+      } catch (_) {
+        currentCredits = null;
+        updateCreditsUi();
+        return false;
+      }
+    }
+
+    window.addEventListener('focus', function() { if (sessionToken) refreshCredits(); });
+    document.addEventListener('visibilitychange', function() {
+      if (!document.hidden && sessionToken) refreshCredits();
+    });
 
     function returnToDashboard() {
       try {
@@ -865,10 +898,7 @@
           redirectToLogin();
           return;
         }
-        if (typeof data.credits === 'number') {
-          currentCredits = data.credits;
-        }
-        updateCreditsUi();
+        await refreshCredits();
         loadSavedAdn();
         byId('auth-gate').style.display = 'none';
         byId('app-content').style.display = 'block';
@@ -886,6 +916,10 @@
 
       if (!topic || !city) {
         showToast('Veuillez indiquer le sujet et la ville ciblée.', true);
+        return;
+      }
+      if (currentCredits === null && !(await refreshCredits())) {
+        showToast('Impossible de vérifier le solde de crédits. Veuillez réessayer.', true);
         return;
       }
       if (currentCredits < cost) {
@@ -923,7 +957,7 @@
         if (typeof data.remainingCredits === 'number') {
           currentCredits = data.remainingCredits;
         } else {
-          currentCredits = Math.max(0, currentCredits - cost);
+          await refreshCredits();
         }
         updateCreditsUi();
 
