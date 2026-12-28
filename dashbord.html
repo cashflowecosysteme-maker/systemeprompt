@@ -327,9 +327,13 @@
         <div class="nav-item" id="nav-studio" onclick="showPanel('studio')">
           <span class="nav-icon">⚡</span> Studio Prompt <span class="nav-arrow">›</span>
         </div>
-        <div class="nav-item" id="nav-studio-image" onclick="showPanel('studio-image')">
-          <span class="nav-icon">🎨</span> Studio Prompt Image <span class="nav-arrow">›</span>
-        </div>
+        <div id="panel-studio-video-seo" class="panel" style="display:none; width:100%; height:100%;">
+  <iframe id="iframe-studio-video-seo" src="/studio-video-seo.html" style="width:100%; height:100%; border:0; background:#060a18;" allow="clipboard-write"></iframe>
+</div>
+        <button type="button" class="nav-item" onclick="ouvrirOutilDansIframe('/studio-video-seo.html', 'Studio Vidéo SEO')">
+  <span>🎬</span>
+  <span>Studio Vidéo SEO</span>
+</button>
         <div class="nav-item" id="nav-journal" onclick="showPanel('journal')">
           <span class="nav-icon">📓</span> Mon Journal <span class="nav-arrow">›</span>
         </div>
