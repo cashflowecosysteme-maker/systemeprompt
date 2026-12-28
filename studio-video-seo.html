@@ -607,6 +607,25 @@
             <button type="button" class="btn-secondary" id="retry-models" style="display:none" onclick="loadVideoModels()">Actualiser la liste des modèles</button>
           </div>
 
+          <div id="model-media" class="field" hidden style="display:none">
+            <label>Médias de référence</label>
+            <div class="audio-options" style="padding:12px 14px;">
+              <div class="field" id="model-media-image-field" hidden style="display:none">
+                <label for="model-media-image">Image de référence<span id="model-media-image-required"></span></label>
+                <input type="file" id="model-media-image" accept="image/*" onchange="updateMediaRequirement()" disabled>
+              </div>
+              <div class="field" id="model-media-video-field" hidden style="display:none">
+                <label for="model-media-video">Vidéo de référence<span id="model-media-video-required"></span></label>
+                <input type="file" id="model-media-video" accept="video/*" onchange="updateMediaRequirement()" disabled>
+              </div>
+              <div class="field" id="model-media-audio-field" hidden style="display:none">
+                <label for="model-media-audio">Audio de référence<span id="model-media-audio-required"></span></label>
+                <input type="file" id="model-media-audio" accept="audio/*" onchange="updateMediaRequirement()" disabled>
+              </div>
+              <p class="cost-note" id="model-media-help" aria-live="polite"></p>
+            </div>
+          </div>
+
           <!-- Les catégories sont déterminées par le modèle sélectionné. -->
           <div class="plan-grid" aria-label="Catégories vidéo">
             <div class="plan-card" id="plan-standard" style="cursor:default">
@@ -784,6 +803,8 @@
     var selectedVideoModel = null;
     var videoModels = [];
         var currentCredits = null;
+    var monthlyAllowance = null;
+    var creditsRequest = null;
     var creditPurchaseUrl = 'https://www.universnyxia.top/vip/imagescredits';
     var sessionToken = '';
     var currentVideoUrl = '';
@@ -806,13 +827,46 @@
       });
     }
 
+    function configureModelMedia() {
+      var m = selectedVideoModel;
+      var accepted = m && Array.isArray(m.acceptedMedia) ? m.acceptedMedia : [];
+      var required = m && Array.isArray(m.requiredMedia) ? m.requiredMedia : [];
+      if (selectedPlan === 'standard') accepted = accepted.filter(function(t) { return t !== 'audio'; });
+      var section = byId('model-media');
+      section.hidden = !accepted.length;
+      section.style.display = accepted.length ? '' : 'none';
+      ['image','video','audio'].forEach(function(type) {
+        var show = accepted.includes(type);
+        var field = byId('model-media-' + type + '-field');
+        var input = byId('model-media-' + type);
+        field.hidden = !show;
+        field.style.display = show ? '' : 'none';
+        input.disabled = !show;
+        input.required = show && required.includes(type);
+        input.value = '';
+        byId('model-media-' + type + '-required').textContent = input.required ? ' (obligatoire)' : ' (facultatif)';
+      });
+      updateMediaRequirement();
+    }
+
+    function updateMediaRequirement() {
+      var missing = [];
+      ['image','video','audio'].forEach(function(type) {
+        var input = byId('model-media-' + type);
+        if (input.required && !(input.files && input.files.length)) missing.push({image:'une image',video:'une vidéo',audio:'un audio'}[type]);
+      });
+      byId('model-media-help').textContent = missing.length ? 'Ajoutez ' + missing.join(' et ') + ' pour ce modèle.' : '';
+      byId('btn-generate').disabled = !selectedVideoModel || !!missing.length;
+      return !missing.length;
+    }
+
     function selectVideoModel() {
       var id = byId('video-model').value;
       selectedVideoModel = videoModels.find(function(m) { return m.id === id && !m.incompatible; }) || null;
       selectedPlan = selectedVideoModel ? selectedVideoModel.tier : null;
       byId('plan-standard').classList.toggle('selected', selectedPlan === 'standard');
       byId('plan-premium').classList.toggle('selected', selectedPlan === 'premium');
-      byId('btn-generate').disabled = !selectedVideoModel;
+      configureModelMedia();
       var audioOptions = byId('premium-audio');
       audioOptions.hidden = selectedPlan !== 'premium';
       audioOptions.style.display = selectedPlan === 'premium' ? '' : 'none';
@@ -831,9 +885,8 @@
       var details = [tier + ' · dès ' + m.baseCredits + ' crédits', tier === 'Standard' ? 'Sans son ni voix' : 'Voix-off et musique'];
       if (Array.isArray(m.durations) && m.durations.length) details.push('Clips : ' + m.durations.filter(function(n) { return n > 0; }).join(', ') + ' s');
       if (Array.isArray(m.resolutions) && m.resolutions.length) details.push(m.resolutions.join(', '));
-      if (!m.pricingVerified) details.push('Tarif du modèle à vérifier');
       byId('model-detail').textContent = details.join(' · ');
-      byId('cost-summary').textContent = m.name + ' — ' + tier + ' · tarif de base ' + m.baseCredits + ' crédits. Montant final et éventuel supplément à confirmer avant génération.';
+      byId('cost-summary').textContent = m.name + ' — ' + tier + ' · tarif de base ' + m.baseCredits + ' crédits. Le coût total sera présenté avant la création.';
     }
 
     async function loadVideoModels() {
@@ -859,7 +912,6 @@
           videoModels.filter(function(m) { return m.tier === tier; }).forEach(function(m) {
             var label = m.name + ' — ' + (tier === 'standard' ? 'Standard' : 'Premium');
             if (m.incompatible) label += ' (' + m.incompatible + ')';
-            else if (!m.pricingVerified) label += ' (tarif à vérifier)';
             var opt = new Option(label, m.id);
             opt.disabled = !!m.incompatible;
             group.appendChild(opt);
@@ -877,15 +929,23 @@
     }
 
     function updateCreditsUi() {
-      byId('credits-badge').textContent = currentCredits === null ? '✦ Solde indisponible' : '✦ ' + currentCredits + ' crédits';
+      var badge = byId('credits-badge');
+      badge.textContent = currentCredits === null ? '✦ Solde indisponible' : '✦ ' + currentCredits + ' crédits';
+      badge.title = monthlyAllowance === null ? 'Solde disponible' : 'Solde disponible · forfait commun : ' + monthlyAllowance + ' crédits par mois';
     }
 
     function openCreditPurchase() {
       window.open(creditPurchaseUrl, '_blank', 'noopener,noreferrer');
     }
 
-    async function refreshCredits() {
-      if (!sessionToken) return false;
+    function refreshCredits() {
+      if (!sessionToken) return Promise.resolve(false);
+      if (creditsRequest) return creditsRequest;
+      creditsRequest = refreshCreditsFromServer().finally(function() { creditsRequest = null; });
+      return creditsRequest;
+    }
+
+    async function refreshCreditsFromServer() {
       try {
         var res = await fetch('/api/studio-image/credits', {
           method: 'POST',
@@ -895,6 +955,7 @@
         var data = await res.json();
         if (!res.ok || !data.success || typeof data.credits !== 'number') throw new Error('Solde indisponible');
         currentCredits = data.credits;
+        monthlyAllowance = typeof data.monthlyAllowance === 'number' ? data.monthlyAllowance : null;
         if (typeof data.purchaseUrl === 'string' && /^https:\/\//i.test(data.purchaseUrl)) {
           creditPurchaseUrl = data.purchaseUrl;
         }
@@ -902,6 +963,7 @@
         return true;
       } catch (_) {
         currentCredits = null;
+        monthlyAllowance = null;
         updateCreditsUi();
         return false;
       }
@@ -980,6 +1042,10 @@
     async function generateVideoSeo() {
       if (!selectedVideoModel) {
         showToast('Choisissez d’abord un modèle vidéo.', true);
+        return;
+      }
+      if (!updateMediaRequirement()) {
+        showToast('Ajoutez les médias requis pour ce modèle.', true);
         return;
       }
       var topic = byId('seo-topic').value.trim();

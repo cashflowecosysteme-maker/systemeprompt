@@ -2994,7 +2994,7 @@ async function handleJournal(request, env) {
 // par OpenRouter dans usage.cost; il n'est jamais affiché au client par cette interface.
 
 // ───────────── CRÉDITS STUDIO IMAGE ─────────────
-// V10 — Portefeuille commun Studio Image et Studio Vidéo SEO :
+// V11 — Portefeuille commun Studio Image et Studio Vidéo SEO :
 // - 1 crédit = 0,10 $ US de coût technique OpenRouter.
 // - Abonnement mensuel 69 $ CAD : +100 crédits après CHAQUE paiement réussi.
 // - Abonnement annuel 497 $ CAD : 1 200 crédits/an, versés 100 par mois pendant 12 mois.
@@ -3004,7 +3004,7 @@ const STUDIO_IMAGE_CREDIT_VALUE_USD = 0.10;
 const STUDIO_IMAGE_PACKS = Object.freeze({ '100': 100, '500': 500, '1000': 1000 });
 const STUDIO_IMAGE_MEMBERSHIP_CREDITS_PER_MONTH = 100;
 const STUDIO_IMAGE_ANNUAL_GRANT_MONTHS = 12;
-const STUDIO_IMAGE_WALLET_VERSION = 'studio-image-credits-v10';
+const STUDIO_IMAGE_WALLET_VERSION = 'studio-image-credits-v11';
 const SYSTEME_IO_IMAGE_WEBHOOK_URL_KEY = 'yKypkWEAA94oN3mU7DqjNZiSFY2XbytfdNtwJNYD99o';
 
 function studioImageCreditKey(email) {
@@ -3129,45 +3129,64 @@ function studioImageApplyAnnualCreditsDue(w, now = new Date()) {
   return changed;
 }
 
-// Passage V9 -> V10 : compléter uniquement le versement du cycle en cours
-// réellement enregistré à 50 crédits. Ne jamais réinitialiser le solde,
-// recréditer les anciens mois, ou accorder une recharge à un compte sans abonnement.
-function studioImageApplyV10CurrentCycleTopUp(w, now = new Date()) {
+// V11 : rattrapage unique et traçable du passage de 50 à 100 crédits.
+// Les crédits déjà consommés et les achats sont conservés; un portefeuille
+// recevant déjà le nouveau forfait ne doit jamais être crédité une seconde fois.
+function studioImageApplyV11TopUp(w, now = new Date()) {
   const m = w.membership || studioImageEmptyMembership();
-  if (!m.active) return false;
   const nowMs = now.getTime();
   let grant = null;
   let cycleStart = null;
   let cycleEnd = null;
-  if (m.plan === 'monthly' && m.lastPaymentAt && m.lastPaymentEventId) {
+  if (m.active && m.plan === 'monthly' && m.lastPaymentAt) {
     cycleStart = m.lastPaymentAt;
     cycleEnd = studioImageAddMonthsISO(cycleStart, 1);
-    grant = w.ledger.find(e => e.type === 'membership_monthly_payment_grant' && e.eventId === m.lastPaymentEventId);
-  } else if (m.plan === 'annual' && m.startedAt && Number(m.annualMonthsGranted) > 0) {
+    grant = w.ledger.find(e => e.type === 'membership_monthly_payment_grant' &&
+      ((m.lastPaymentEventId && e.eventId === m.lastPaymentEventId) ||
+       (Number.isFinite(Date.parse(e.at || '')) && Date.parse(e.at) >= Date.parse(cycleStart) && Date.parse(e.at) < Date.parse(cycleEnd))));
+  } else if (m.active && m.plan === 'annual' && m.startedAt && Number(m.annualMonthsGranted) > 0) {
     const month = Math.min(STUDIO_IMAGE_ANNUAL_GRANT_MONTHS, Number(m.annualMonthsGranted));
     cycleStart = studioImageAddMonthsISO(m.startedAt, month - 1);
     cycleEnd = studioImageAddMonthsISO(m.startedAt, month);
-    grant = w.ledger.find(e => e.type === 'membership_annual_monthly_grant' &&
-      Number(e.monthNumber) === month &&
-      (e.dueAt === cycleStart || (month === 1 && m.lastPaymentEventId && e.eventId === m.lastPaymentEventId)));
+    grant = w.ledger.find(e => e.type === 'membership_annual_monthly_grant' && Number(e.monthNumber) === month &&
+      (e.dueAt === cycleStart || (month === 1 && m.lastPaymentEventId && e.eventId === m.lastPaymentEventId) ||
+       (Number.isFinite(Date.parse(e.at || '')) && Date.parse(e.at) >= Date.parse(cycleStart) && Date.parse(e.at) < Date.parse(cycleEnd))));
   }
-  if (!grant || Number(grant.credits) !== 50 || !cycleStart || !cycleEnd) return false;
-  const startMs = new Date(cycleStart).getTime();
-  const endMs = new Date(cycleEnd).getTime();
-  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || nowMs < startMs || nowMs >= endMs) return false;
-  const qty = STUDIO_IMAGE_MEMBERSHIP_CREDITS_PER_MONTH - Number(grant.credits);
+  const startMs = Date.parse(cycleStart || '');
+  const endMs = Date.parse(cycleEnd || '');
+  const currentCycle = Number.isFinite(startMs) && Number.isFinite(endMs) && nowMs >= startMs && nowMs < endMs;
+  const already = w.ledger.some(e => {
+    const sameCycle = currentCycle && (e.cycleStart === cycleStart || (grant?.eventId && e.eventId === grant.eventId) ||
+      (Number.isFinite(Date.parse(e.at || '')) && Date.parse(e.at) >= startMs && Date.parse(e.at) < endMs));
+    return (e.type === 'membership_v10_current_cycle_topup' || e.type === 'membership_v11_current_cycle_topup') && sameCycle ||
+      (e.type === 'admin_add' && Number(e.credits) === 50 && sameCycle && /régularisation du forfait à 100/i.test(String(e.note || '')));
+  });
+  if (already) return false;
+  let qty = 0;
+  let type = '';
+  if (currentCycle && grant && Number(grant.credits) === 50) {
+    qty = 50;
+    type = 'membership_v11_current_cycle_topup';
+  } else {
+    // Anciens comptes de départ (incluant les attributions manuelles historiques)
+    // qui n'ont reçu que les 50 crédits initiaux, jamais utilisés ni rechargés.
+    // Ne pas confondre avec un solde de 50 résultant de dépenses sur 100 crédits.
+    const initial50 = w.balance === 50 && (w.lifetimeAdded === 50 || w.lifetimeAdded === 0) &&
+      w.lifetimeSpent === 0 && w.lifetimeCostUsd === 0 && !m.canceledAt && (!m.plan || m.active) &&
+      !w.ledger.some(e => e.type === 'purchase' || e.type === 'membership_v10_current_cycle_topup' ||
+        e.type === 'membership_v11_current_cycle_topup' || e.type === 'legacy_v11_initial_credit_topup' || Number(e.credits) < 0);
+    if (initial50) {
+      if (w.lifetimeAdded === 0) w.lifetimeAdded = 50;
+      qty = 50;
+      type = 'legacy_v11_initial_credit_topup';
+    }
+  }
+  if (!qty) return false;
   w.balance += qty;
   w.lifetimeAdded += qty;
-  w.ledger.unshift({
-    type: 'membership_v10_current_cycle_topup',
-    plan: m.plan,
-    credits: qty,
-    eventId: grant.eventId || null,
-    cycleStart,
-    balanceAfter: w.balance,
-    note: 'Passage du forfait commun à 100 crédits · complément du cycle en cours',
-    at: now.toISOString()
-  });
+  w.ledger.unshift({ type, plan: m.plan, credits: qty, eventId: grant?.eventId || null,
+    cycleStart, balanceAfter: w.balance,
+    note: 'Régularisation du forfait commun de 50 à 100 crédits', at: now.toISOString() });
   return true;
 }
 
@@ -3183,7 +3202,7 @@ async function studioImageReadWallet(env, email) {
   const priorVersion = w.walletVersion;
   let changed = studioImageApplyV9Migration(w);
   if (studioImageApplyAnnualCreditsDue(w)) changed = true;
-  if (priorVersion !== STUDIO_IMAGE_WALLET_VERSION && studioImageApplyV10CurrentCycleTopUp(w)) changed = true;
+  if (rawWallet && priorVersion !== STUDIO_IMAGE_WALLET_VERSION && studioImageApplyV11TopUp(w)) changed = true;
 
   if (changed) return await studioImageWriteWallet(env, email, w);
   return w;
@@ -3355,6 +3374,7 @@ async function handleStudioImageCredits(request, env) {
   return json({
     success: true,
     credits: Math.max(0, Math.floor(w.balance)),
+    monthlyAllowance: STUDIO_IMAGE_MEMBERSHIP_CREDITS_PER_MONTH,
     purchaseUrl: studioImagePurchaseUrl(env) || null
   });
 }
@@ -3598,23 +3618,34 @@ function studioVideoPublicModel(m) {
   const durations = arr(m.supported_durations, params.duration?.values);
   const resolutions = arr(m.supported_resolutions, params.resolution?.values);
   const ratios = arr(m.supported_aspect_ratios, params.aspect_ratio?.values);
-  const requirements = arr(m.required_input_modalities, null);
+  const types = list => (Array.isArray(list) ? list : []).map(x => typeof x === 'string' ? x : x?.type).filter(Boolean);
+  const mediaTypes = ['image', 'video', 'audio'];
+  const requirements = types(m.required_input_modalities);
+  const requiredMedia = [...new Set(requirements.filter(x => mediaTypes.includes(x)))];
+  const acceptedMedia = [...new Set([...types(m.input_modalities).filter(x => mediaTypes.includes(x)), ...requiredMedia])];
+  if (Array.isArray(m.supported_frame_images) && m.supported_frame_images.length && !acceptedMedia.includes('image')) acceptedMedia.push('image');
+  // Les avatars HeyGen nécessitent un média source; si le catalogue ne fournit
+  // pas ses champs normalisés, conserver au minimum le formulaire image/audio.
+  if (/^heygen\//i.test(id)) {
+    for (const type of ['image','audio']) if (!acceptedMedia.includes(type)) acceptedMedia.push(type);
+    if (/avatar/i.test(id)) for (const type of ['image','audio']) if (!requiredMedia.includes(type)) requiredMedia.push(type);
+  }
   const tasks = arr(m.supported_tasks, null);
   let incompatibility = '';
   if (ratios && !ratios.includes('9:16')) incompatibility = 'Format 9:16 non proposé';
-  else if (requirements && requirements.some(x => x !== 'text')) incompatibility = 'Média de référence requis';
-  else if (tasks && !tasks.includes('generate')) incompatibility = 'Ne génère pas de vidéo à partir du texte';
+  else if (requirements.some(x => x !== 'text' && !mediaTypes.includes(x))) incompatibility = 'Entrée non prise en charge';
+  else if (tasks && !tasks.includes('generate')) incompatibility = 'Modèle réservé à l’édition ou à l’extension';
   const sku = m.pricing_skus || {};
   const raw = sku.duration_seconds_without_audio ?? (m.generate_audio === false ? sku.duration_seconds : undefined);
   const muteRate = typeof raw === 'string' || typeof raw === 'number' ? Number(raw) : NaN;
   const mutePriceKnown = Number.isFinite(muteRate) && muteRate >= 0;
   // Les SKU par token/image/vidéo ne sont jamais interprétés comme des tarifs par seconde.
-  const standard = mutePriceKnown && muteRate * 45 <= 33 * STUDIO_IMAGE_CREDIT_VALUE_USD + 1e-9;
+  const standard = !requiredMedia.includes('audio') && !/^heygen\//i.test(id) && mutePriceKnown && muteRate * 45 <= 33 * STUDIO_IMAGE_CREDIT_VALUE_USD + 1e-9;
   return {
     id, name: String(m.name || id), tier: standard ? 'standard' : 'premium',
     baseCredits: standard ? 33 : 100,
-    pricingVerified: mutePriceKnown,
-    durations, resolutions, ratios, incompatible: incompatibility,
+    acceptedMedia: standard ? acceptedMedia.filter(x => x !== 'audio') : acceptedMedia,
+    requiredMedia, durations, resolutions, ratios, incompatible: incompatibility,
     audio: m.generate_audio === true || params.generate_audio?.type === 'boolean'
   };
 }
