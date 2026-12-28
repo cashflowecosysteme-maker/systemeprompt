@@ -18,6 +18,10 @@ binding = "AI"
 binding = "VECTORIZE_INDEX"
 index_name = "univers-livres"
 
+[[r2_buckets]]
+binding = "MEDIA_BUCKET"
+bucket_name = "nyxia-studio-media"
+
 [vars]
 SITE_URL = "https://univers.nyxia.top"
 SYSTEME_ACTIVATION_FIELD = "lien_activation_nyxia"
