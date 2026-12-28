@@ -904,16 +904,15 @@
         });
         var data = await res.json();
         if (!res.ok || !data.success || !Array.isArray(data.models) || !data.models.length) throw new Error(data.error || 'Catalogue vide');
-        videoModels = data.models;
+        videoModels = data.models.filter(function(m) { return m && !m.incompatible; });
+        if (!videoModels.length) throw new Error('Aucun modèle adapté au Studio Vidéo SEO disponible actuellement.');
         select.replaceChildren(new Option('Choisir un modèle vidéo…', ''));
         ['standard','premium'].forEach(function(tier) {
           var group = document.createElement('optgroup');
           group.label = tier === 'standard' ? 'Standard — dès 33 crédits' : 'Premium — dès 100 crédits';
           videoModels.filter(function(m) { return m.tier === tier; }).forEach(function(m) {
             var label = m.name + ' — ' + (tier === 'standard' ? 'Standard' : 'Premium');
-            if (m.incompatible) label += ' (' + m.incompatible + ')';
             var opt = new Option(label, m.id);
-            opt.disabled = !!m.incompatible;
             group.appendChild(opt);
           });
           if (group.children.length) select.appendChild(group);

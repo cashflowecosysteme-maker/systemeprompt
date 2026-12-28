@@ -3665,7 +3665,7 @@ async function handleStudioVideoModels(request, env) {
     if (!upstream.ok) return json({ error: 'Catalogue vidéo OpenRouter indisponible.' }, 502);
     const result = await upstream.json();
     if (!Array.isArray(result.data)) return json({ error: 'Catalogue vidéo invalide.' }, 502);
-    const models = result.data.map(studioVideoPublicModel).filter(Boolean)
+    const models = result.data.map(studioVideoPublicModel).filter(model => model && !model.incompatible)
       .sort((a,b) => a.name.localeCompare(b.name));
     return json({ success: true, models });
   } catch (_) { return json({ error: 'Impossible de joindre OpenRouter.' }, 502); }
