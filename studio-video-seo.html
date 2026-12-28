@@ -568,7 +568,7 @@
         <div class="brand-icon">🎬</div>
         <div>
           <h1>Studio Vidéo SEO</h1>
-          <p>Créez vos vidéos locales verticales de 45 secondes en quelques clics</p>
+          <p>Créez vos vidéos locales verticales jusqu’à 45 secondes en quelques clics</p>
         </div>
       </div>
 
@@ -596,7 +596,7 @@
       <div class="grid-main">
         <div class="card">
           <h2>Configuration de la Vidéo SEO</h2>
-          <p class="card-sub">Choisissez votre modèle vidéo Standard ou Premium (format vertical 9:16 — durée 45 secondes), puis décrivez votre offre locale.</p>
+          <p class="card-sub">Choisissez votre modèle vidéo Standard ou Premium (format vertical 9:16 — jusqu’à 45 secondes), puis décrivez votre offre locale.</p>
 
           <div class="field">
             <label for="video-model">Modèle de génération vidéo</label>
@@ -607,6 +607,10 @@
             <button type="button" class="btn-secondary" id="retry-models" style="display:none" onclick="loadVideoModels()">Actualiser la liste des modèles</button>
           </div>
 
+          <div class="field-row">
+            <div class="field"><label for="video-duration">Durée</label><select id="video-duration"></select></div>
+            <div class="field"><label for="video-resolution">Résolution</label><select id="video-resolution"></select></div>
+          </div>
           <div id="model-media" class="field" hidden style="display:none">
             <label>Médias de référence</label>
             <div class="audio-options" style="padding:12px 14px;">
@@ -634,7 +638,7 @@
                 <span class="plan-badge plan-badge-std">Dès 33 crédits</span>
               </div>
               <ul class="plan-list">
-                <li>Vidéo verticale 45 secondes</li>
+                <li>Vidéo verticale jusqu’à 45 secondes</li>
                 <li>Sous-titres dynamiques intégrés</li>
                 <li>3 vidéos avec 100 crédits au tarif de base</li>
                 <li>Sans son, musique ni voix-off</li>
@@ -647,7 +651,7 @@
                 <span class="plan-badge">Dès 100 crédits</span>
               </div>
               <ul class="plan-list">
-                <li>Vidéo verticale 45 secondes</li>
+                <li>Vidéo verticale jusqu’à 45 secondes</li>
                 <li>Sous-titres dynamiques intégrés</li>
                 <li>Voix-off IA en français incluse</li>
                 <li>Musique de fond intégrée</li>
@@ -700,8 +704,9 @@
           </details>
 
           <button type="button" class="btn-primary" id="btn-generate" disabled onclick="generateVideoSeo()">
-            🎬 Générer ma Vidéo SEO (45 s)
+            🎬 Générer ma Vidéo SEO
           </button>
+          <button type="button" class="btn-secondary" onclick="resumeVideoSeo()">Reprendre ma vidéo</button>
           <p class="cost-note" id="cost-summary">Sélectionnez un modèle. Le coût final doit être confirmé avant toute génération.</p>
         </div>
 
@@ -714,7 +719,7 @@
 
           <div class="phone-frame" id="phone-frame">
             <div class="placeholder-icon">📱</div>
-            <p class="placeholder-title">Votre vidéo 45 s apparaîtra ici</p>
+            <p class="placeholder-title">Votre vidéo apparaîtra ici</p>
             <p class="placeholder-text">Remplissez les informations à gauche puis lancez la génération.</p>
           </div>
 
@@ -856,7 +861,7 @@
         if (input.required && !(input.files && input.files.length)) missing.push({image:'une image',video:'une vidéo',audio:'un audio'}[type]);
       });
       byId('model-media-help').textContent = missing.length ? 'Ajoutez ' + missing.join(' et ') + ' pour ce modèle.' : '';
-      byId('btn-generate').disabled = !selectedVideoModel || !!missing.length;
+      byId('btn-generate').disabled = videoBusy || !selectedVideoModel || !!missing.length;
       return !missing.length;
     }
 
@@ -867,6 +872,7 @@
       byId('plan-standard').classList.toggle('selected', selectedPlan === 'standard');
       byId('plan-premium').classList.toggle('selected', selectedPlan === 'premium');
       configureModelMedia();
+      fillVideoOptions();
       var audioOptions = byId('premium-audio');
       audioOptions.hidden = selectedPlan !== 'premium';
       audioOptions.style.display = selectedPlan === 'premium' ? '' : 'none';
@@ -1038,31 +1044,179 @@
       }
     }
 
-    async function generateVideoSeo() {
-      if (!selectedVideoModel) {
-        showToast('Choisissez d’abord un modèle vidéo.', true);
-        return;
+    var videoBusy = false;
+    var activeVideoJob = '';
+    async function videoApi(op, data, binary) {
+      var options = {method:'POST'};
+      if(data instanceof FormData){data.append('token',sessionToken);options.body=data;}
+      else {options.headers={'Content-Type':'application/json'};options.body=JSON.stringify(Object.assign({token:sessionToken},data));}
+      var response=await fetch('/api/video-seo/'+op,options);
+      if(binary&&response.ok)return response.blob();
+      var result=await response.json();
+      if(!response.ok||!result.success)throw new Error(result.error||'Le service vidéo est indisponible.');
+      return result;
+    }
+    function fillVideoOptions(){
+      var m=selectedVideoModel;
+      byId('video-duration').replaceChildren();
+      byId('video-resolution').replaceChildren();
+      if(!m)return;
+      (m.durations||[]).forEach(function(n){byId('video-duration').append(new Option(n+' secondes',n));});
+      (m.resolutions||[]).forEach(function(n){byId('video-resolution').append(new Option(n,n));});
+      byId('video-duration').value=String(Math.max.apply(null,m.durations));
+    }
+    function videoStatus(message){byId('render-status').textContent=message;}
+    async function videoCompose(blobs,job,voice,music,context){
+      var mime=['video/mp4;codecs=avc1.42001f,mp4a.40.2','video/mp4'].find(function(t){return MediaRecorder.isTypeSupported(t);});
+      if(!mime)throw new Error('Utilisez Chrome ou Edge récent pour assembler le MP4.');
+      var canvas=document.createElement('canvas');canvas.width=720;canvas.height=1280;
+      var ctx=canvas.getContext('2d'),stream=canvas.captureStream(30),dest;
+      if(job.tier==='premium'){
+        await context.resume();dest=context.createMediaStreamDestination();
+        dest.stream.getAudioTracks().forEach(function(t){stream.addTrack(t);});
       }
-      if (!updateMediaRequirement()) {
-        showToast('Ajoutez les médias requis pour ce modèle.', true);
-        return;
+      var audioSources=[];
+      if(dest){
+        for(var item of [{file:voice,gain:1},{file:music,gain:.2}]){
+          if(!item.file)continue;
+          var buffer=await context.decodeAudioData(await item.file.arrayBuffer());
+          var source=context.createBufferSource();source.buffer=buffer;source.loop=item.file===music;
+          var gain=context.createGain();gain.gain.value=item.gain;source.connect(gain).connect(dest);audioSources.push(source);
+        }
       }
-      var topic = byId('seo-topic').value.trim();
-      var city = byId('seo-city').value.trim();
-      if (!topic || !city) {
-        showToast('Veuillez indiquer le sujet et la ville ciblée.', true);
-        return;
+      var recorder=new MediaRecorder(stream,{mimeType:mime,videoBitsPerSecond:4500000});
+      var chunks=[],finish=new Promise(function(resolve,reject){
+        recorder.ondataavailable=function(e){if(e.data.size)chunks.push(e.data);};
+        recorder.onstop=function(){resolve(new Blob(chunks,{type:'video/mp4'}));};
+        recorder.onerror=function(){reject(new Error('Assemblage MP4 impossible.'));};
+      });
+      var started=false,elapsed=0;
+      try{
+        for(var blob of blobs){
+          var src=URL.createObjectURL(blob),v=document.createElement('video');v.playsInline=true;v.preload='auto';v.src=src;
+          var node;
+          if(dest&&!voice){node=context.createMediaElementSource(v);node.connect(dest);}
+          else v.muted=true;
+          try{
+            await new Promise(function(resolve,reject){v.onloadeddata=resolve;v.onerror=function(){reject(new Error('Séquence vidéo illisible.'));};if(v.readyState>=2)resolve();});
+            var paint=function(){
+              var w=canvas.width,h=canvas.height,ratio=Math.max(w/v.videoWidth,h/v.videoHeight);
+              ctx.fillStyle='#000';ctx.fillRect(0,0,w,h);
+              ctx.drawImage(v,(w-v.videoWidth*ratio)/2,(h-v.videoHeight*ratio)/2,v.videoWidth*ratio,v.videoHeight*ratio);
+              var position=Math.min(job.caption.length-1,Math.floor((elapsed+v.currentTime)/Math.max(1,job.duration)*job.caption.length));
+              var caption=job.caption[Math.max(0,position)]||'';
+              ctx.font='bold 38px Arial';ctx.textAlign='center';ctx.textBaseline='middle';
+              var words=caption.split(/\s+/),lines=[],line='';
+              words.forEach(function(word){var c=(line+' '+word).trim();if(ctx.measureText(c).width>canvas.width-68&&line){lines.push(line);line=word;}else line=c;});if(line)lines.push(line);
+              lines=lines.slice(0,4);
+              var height=lines.length*48+32,y=canvas.height-180-height;
+              ctx.fillStyle='rgba(7,9,22,.82)';ctx.fillRect(22,y,canvas.width-44,height);
+              ctx.fillStyle='#fff';lines.forEach(function(l,i){ctx.fillText(l,canvas.width/2,y+40+i*48,canvas.width-70);});
+            };
+            paint();
+            if(!started){recorder.start(1000);started=true;audioSources.forEach(function(s){s.start();});}
+            await v.play();
+            await new Promise(function(resolve,reject){
+              var frame;
+              var tick=function(){paint();if(!v.ended)frame=requestAnimationFrame(tick);else resolve();};
+              v.onended=function(){cancelAnimationFrame(frame);paint();resolve();};v.onerror=function(){cancelAnimationFrame(frame);reject(new Error('Lecture interrompue.'));};tick();
+            });
+            elapsed+=v.duration;
+          }finally{v.pause();if(node)node.disconnect();URL.revokeObjectURL(src);}
+        }
+        recorder.stop();return await finish;
+      }finally{
+        if(recorder.state!=='inactive')recorder.stop();
+        stream.getTracks().forEach(function(t){t.stop();});
+        audioSources.forEach(function(s){try{s.stop();}catch(_){}});
+        if(context)await context.close();
       }
-      // Le calcul de coût et la génération 45 s ne sont pas raccordés au Worker
-      // fourni. Aucun modèle n'est soumis ni débité avant un devis serveur validé.
-      showToast('Calcul préalable et génération vidéo en attente de raccordement. Aucun crédit débité.', true);
+    }
+    async function videoContinue(job,voice,music,context){
+      activeVideoJob=job.id;sessionStorage.setItem('nyxia_video_job',job.id);
+      while(job.state==='running'){
+        videoStatus('Génération '+job.completed+'/'+job.total);
+        await new Promise(function(r){setTimeout(r,5000);});
+        job=await videoApi('status',{id:job.id});
+      }
+      if(job.state==='failed'){sessionStorage.removeItem('nyxia_video_job');activeVideoJob='';await refreshCredits();throw new Error('La génération a échoué. Les crédits ont été restitués.');}
+      if(job.state==='render'){
+        videoStatus('Assemblage MP4');
+        var clips=[];
+        for(var i=0;i<job.total;i++)clips.push(await videoApi('clip',{id:job.id,index:i},true));
+        var rendered=await videoCompose(clips,job,voice,music,context);
+        var form=new FormData();form.append('id',job.id);form.append('file',rendered,'video-seo.mp4');
+        videoStatus('Enregistrement');
+        job=await videoApi('finish',form);
+      }
+      if(job.state!=='done'||!job.mediaUrl)throw new Error('La tâche est en attente. Utilisez Reprendre ma vidéo.');
+      currentVideoUrl=job.mediaUrl;
+      var player=document.createElement('video');player.src=currentVideoUrl;player.controls=true;player.playsInline=true;player.style.cssText='width:100%;height:100%;object-fit:contain;border-radius:inherit;';player.muted=job.tier==='standard';
+      byId('phone-frame').replaceChildren(player);byId('btn-download').disabled=false;
+      videoStatus('Terminée');sessionStorage.removeItem('nyxia_video_job');activeVideoJob='';await refreshCredits();
+      showToast('Votre vidéo est prête !');
+      if(job.streamUid){
+        (async function(){
+          for(var attempt=0;attempt<30;attempt++){
+            try{
+              var stream=await videoApi('stream',{id:job.id});
+              if(stream.ready&&currentVideoUrl===job.mediaUrl){
+                var frame=document.createElement('iframe');frame.src=stream.iframe;frame.title='Lecteur vidéo NyXia';frame.allow='accelerometer; gyroscope; autoplay; encrypted-media; picture-in-picture';frame.allowFullscreen=true;frame.style.cssText='width:100%;height:100%;border:0;';
+                if(player.paused)byId('phone-frame').replaceChildren(frame);return;
+              }
+            }catch(_){}
+            await new Promise(function(r){setTimeout(r,5000);});
+          }
+        })();
+      }
+    }
+    async function generateVideoSeo(){
+      if(videoBusy||!selectedVideoModel||!updateMediaRequirement())return;
+      if(sessionStorage.getItem('nyxia_video_job')){showToast('Une vidéo est déjà en attente. Utilisez Reprendre ma vidéo.',true);return;}
+      var topic=byId('seo-topic').value.trim(),city=byId('seo-city').value.trim();
+      if(!topic||!city){showToast('Veuillez indiquer le sujet et la ville ciblée.',true);return;}
+      if(!window.MediaRecorder||!MediaRecorder.isTypeSupported('video/mp4')){showToast('Utilisez Chrome ou Edge récent pour la création MP4.',true);return;}
+      videoBusy=true;byId('btn-generate').disabled=true;
+      var premium=selectedVideoModel.tier==='premium',context=premium?new AudioContext():null;
+      try{
+        if(context)await context.resume();
+        var voice=premium?byId('custom-voice').files[0]:null,music=premium?byId('custom-music').files[0]:null;
+        var refs={};videoStatus('Préparation');
+        for(var type of ['image','video','audio']){
+          var input=byId('model-media-'+type);
+          if(!input.disabled&&input.files[0]){
+            var f=new FormData();f.append('file',input.files[0]);refs[type]=(await videoApi('upload',f)).id;
+          }
+        }
+        var quote=await videoApi('quote',{model:selectedVideoModel.id,duration:Number(byId('video-duration').value),resolution:byId('video-resolution').value,topic:topic,city:city,tone:byId('seo-tone').value,cta:byId('seo-cta').value,refs:refs});
+        byId('cost-summary').textContent='Total : '+quote.credits+' crédits · '+quote.duration+' s';
+        if(quote.balance<quote.credits){showToast('Solde insuffisant. Rechargez votre portefeuille.',true);videoStatus('Prêt');return;}
+        if(!window.confirm('Créer cette vidéo de '+quote.duration+' secondes pour '+quote.credits+' crédits ?')){videoStatus('Prêt');return;}
+        // Conserver l'identifiant AVANT la requête payante, pour reprendre sans nouvelle facture.
+        activeVideoJob=quote.id;sessionStorage.setItem('nyxia_video_job',quote.id);
+        var job=await videoApi('generate',{id:quote.id});await refreshCredits();
+        await videoContinue(job,voice,music,context);
+      }catch(e){videoStatus('Interrompue');showToast(e.message,true);}
+      finally{videoBusy=false;updateMediaRequirement();if(context&&context.state!=='closed')await context.close();}
+    }
+    async function resumeVideoSeo(){
+      if(videoBusy)return;
+      var id=sessionStorage.getItem('nyxia_video_job');if(!id){showToast('Aucune vidéo en attente.');return;}
+      videoBusy=true;var context;
+      try{
+        context=new AudioContext();await context.resume();
+        var job=await videoApi('status',{id:id});
+        if(job.state==='quote'){showToast('Confirmez de nouveau la création. Aucun lancement enregistré.',true);sessionStorage.removeItem('nyxia_video_job');return;}
+        await videoContinue(job,byId('custom-voice').files[0],byId('custom-music').files[0],context);
+      }catch(e){showToast(e.message,true);}
+      finally{videoBusy=false;if(context&&context.state!=='closed')await context.close();updateMediaRequirement();}
     }
 
     function downloadCurrentVideo() {
       if (!currentVideoUrl) return;
       var a = document.createElement('a');
       a.href = currentVideoUrl;
-      a.download = 'video-seo-45s.mp4';
+      a.download = 'video-seo.mp4';
       document.body.appendChild(a);
       a.click();
       a.remove();

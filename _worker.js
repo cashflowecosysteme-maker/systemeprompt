@@ -549,6 +549,7 @@ const nxOriginalWorker = {
       if (path === '/api/chat' && request.method === 'POST') return await handleChat(request, env);
       if (path === '/api/studio-chat' && request.method === 'POST') return await handleStudioChat(request, env);
       if (path === '/api/video-seo/models' && request.method === 'POST') return await handleStudioVideoModels(request, env);
+      if (path.startsWith('/api/video-seo/')) return await nxVideoRoute(request, env, path);
       if (path === '/api/studio-image/generate' && request.method === 'POST') return await handleStudioImageGenerate(request, env);
       if (path === '/api/studio-image/history' && request.method === 'POST') return await handleStudioImageHistory(request, env);
       if (path === '/api/studio-image/file' && request.method === 'GET') return await handleStudioImageFile(request, env, url);
@@ -3665,7 +3666,7 @@ async function handleStudioVideoModels(request, env) {
     if (!upstream.ok) return json({ error: 'Catalogue vidéo OpenRouter indisponible.' }, 502);
     const result = await upstream.json();
     if (!Array.isArray(result.data)) return json({ error: 'Catalogue vidéo invalide.' }, 502);
-    const models = result.data.map(studioVideoPublicModel).filter(model => model && !model.incompatible)
+    const models = result.data.map(nxVideoOptions).filter(Boolean).map(({plans,...model})=>model)
       .sort((a,b) => a.name.localeCompare(b.name));
     return json({ success: true, models });
   } catch (_) { return json({ error: 'Impossible de joindre OpenRouter.' }, 502); }
@@ -4223,4 +4224,222 @@ async function nxChatCompletionFetch(url, options) {
   headers.delete('content-length'); headers.delete('content-encoding');
   headers.set('content-type', 'application/json');
   return new Response(JSON.stringify(result), {status: response.status, headers});
+}
+
+
+// Studio vidéo : devis, tâches OpenRouter, fichiers privés R2 et publication Stream.
+const nxVideoLocks = new Map();
+const nxVideoKey = id => 'studio_video_job:' + id;
+const nxVideoBucket = env => env.MEDIA_BUCKET || env.VIDEO_BUCKET || env.R2_BUCKET;
+const nxVideoId = id => /^[a-f0-9-]{36}$/.test(String(id || ''));
+async function nxVideoLock(key, fn) {
+  const previous = nxVideoLocks.get(key) || Promise.resolve();
+  const next = previous.catch(()=>{}).then(fn);
+  nxVideoLocks.set(key,next);
+  try { return await next; } finally { if(nxVideoLocks.get(key)===next) nxVideoLocks.delete(key); }
+}
+async function nxVideoGet(env,key) { const raw=await env.CASHFLOW_KV.get(key); return raw?JSON.parse(raw):null; }
+async function nxVideoSave(env,j) { await env.CASHFLOW_KV.put(nxVideoKey(j.id),JSON.stringify(j),{expirationTtl: 604800}); }
+function nxVideoErr(message,status=400) { const e=new Error(message);e.status=status;throw e; }
+async function nxVideoCatalog(env) {
+  const r=await fetch('https://openrouter.ai/api/v1/videos/models',{headers:{Authorization:'Bearer '+studioImageOpenRouterKey(env)}});
+  if(!r.ok) nxVideoErr('Catalogue momentanément indisponible.',502);
+  const d=await r.json(); return Array.isArray(d.data)?d.data:[];
+}
+function nxVideoRate(m,res,audio) {
+  const sku=m.pricing_skus||{};
+  const mode=audio?'with_audio':'without_audio';
+  const keys=['duration_seconds_'+mode+'_'+res,'duration_seconds_'+res+'_'+mode,'duration_seconds_'+mode,'duration_seconds_'+res,'duration_seconds','cents_per_second_output'];
+  for(const k of keys) if(Object.hasOwn(sku,k) && Number.isFinite(Number(sku[k])) && Number(sku[k])>0) {
+    // Les coûts par token, par référence et les SKU inconnus ne sont pas extrapolés.
+    const extras=Object.keys(sku).filter(x=>!/^duration_seconds(?:_|$)/.test(x)&&!['cents_per_second_output','minimum_cents_per_generation','cents_per_image_input'].includes(x));
+    if(extras.length) return null;
+    return Number(sku[k])/(k.startsWith('cents_')?100:1);
+  }
+  return null;
+}
+function nxVideoOptions(m) {
+  const p=studioVideoPublicModel(m); if(!p||p.incompatible||!p.ratios?.includes('9:16'))return null;
+  const d=(p.durations||[]).map(Number).filter(n=>Number.isInteger(n)&&n>0&&n<=45);
+  const res=(p.resolutions||[]).filter(x=>typeof x==='string');
+  if(!d.length||!res.length)return null;
+  const standard=p.tier==='standard';
+  if(!standard&&!p.audio&&!p.requiredMedia.includes('audio'))return null;
+  const usable=res.filter(r=>nxVideoRate(m,r,!standard)!==null);
+  if(!usable.length)return null;
+  const plans={0:[]};
+  for(let n=1;n<=45;n++)for(const v of [...d].sort((a,b)=>b-a))if(plans[n-v]&&( !plans[n]||plans[n].length>plans[n-v].length+1))plans[n]=[...plans[n-v],v];
+  // Les références vidéo/audio ne sont pas répétées sur plusieurs générations.
+  const lengths=Object.keys(plans).map(Number).filter(n=>n>0&&(d.includes(n)||(!p.requiredMedia.includes('audio')&&!p.requiredMedia.includes('video')&&n===45)));
+  return {...p,resolutions:usable,durations:lengths,plans};
+}
+async function nxVideoWalletChange(env,j,refund=false) {
+  return nxVideoLock('wallet:'+j.email,async()=>{
+    const w=await studioImageReadWallet(env,j.email);
+    const eventId='video:'+j.id+(refund?':refund':':reserve');
+    if(w.ledger.some(x=>x.eventId===eventId))return w.balance;
+    if(refund && !w.ledger.some(x=>x.eventId==='video:'+j.id+':reserve'))return w.balance;
+    if(!refund&&w.balance<j.credits)nxVideoErr('Crédits insuffisants. Rechargez votre portefeuille.',402);
+    const delta=refund?j.credits:-j.credits;
+    w.balance+=delta;w.lifetimeSpent=Math.max(0,(w.lifetimeSpent||0)-delta);
+    w.ledger.unshift({type:refund?'video_refund':'video_reservation',eventId,credits:delta,balanceAfter:w.balance,at:new Date().toISOString()});
+    await studioImageWriteWallet(env,j.email,w);return w.balance;
+  });
+}
+async function nxVideoFail(env,j) {
+  await nxVideoWalletChange(env,j,true);j.state='failed';await nxVideoSave(env,j);
+}
+async function nxVideoAdvance(env,j) {
+  if(j.state!=='running')return;
+  const key=studioImageOpenRouterKey(env), headers={Authorization:'Bearer '+key, 'Content-Type':'application/json'};
+  const clip=j.clips.find(c=>!c.stored);
+  if(!clip){j.state='render';await nxVideoSave(env,j);return;}
+  if(!clip.id){
+    let r;
+    try{r=await fetch('https://openrouter.ai/api/v1/videos',{method:'POST',headers:{...headers,'Idempotency-Key':j.id+'-'+clip.index},body:JSON.stringify(clip.payload)});}catch(_){return;}
+    if(!r.ok){if(r.status>=400&&r.status<500&&![409,429].includes(r.status))await nxVideoFail(env,j);return;}
+    const d=await r.json();if(!d.id)return;
+    clip.id=d.id;
+    try{const u=new URL(d.polling_url);if(u.protocol==='https:' && /(^|\.)openrouter\.ai$/.test(u.hostname))clip.pollingUrl=u.href;}catch(_){}
+    await nxVideoSave(env,j);return;
+  }
+  const r=await fetch(clip.pollingUrl||'https://openrouter.ai/api/v1/videos/'+encodeURIComponent(clip.id),{headers,redirect:'error'});
+  if(!r.ok)return;
+  const d=await r.json();
+  if(['failed','cancelled','canceled','error','expired'].includes(d.status)){await nxVideoFail(env,j);return;}
+  if(!['completed','succeeded'].includes(d.status))return;
+  let u=d.unsigned_urls?.[0], signed=false;
+  if(!u){u=d.urls?.[0];signed=true;}
+  if(!u)return;
+  const target=new URL(u);
+  if(target.protocol!=='https:')return;
+  if(!signed&&!/(^|\.)openrouter\.ai$/.test(target.hostname))return;
+  let v=await fetch(target.href,{headers:signed?{}:{Authorization:'Bearer '+key},redirect:'manual'});
+  if([301,302,303,307,308].includes(v.status)){
+    const next=new URL(v.headers.get('Location'),target);if(next.protocol!=='https:')return;
+    v=await fetch(next.href,{redirect:'error'});
+  }
+  if(!v.ok||!v.body)return;
+  await nxVideoBucket(env).put('studio-video/'+j.id+'/clip-'+clip.index+'.mp4',v.body,{httpMetadata:{contentType:'video/mp4'}});
+  clip.stored=true;clip.cost=Number(d.usage?.cost)||0;
+  if(j.clips.every(c=>c.stored))j.state='render';
+  await nxVideoSave(env,j);
+}
+function nxVideoPublic(j) {
+  return {success:true,id:j.id,state:j.state,credits:j.credits,duration:j.duration,completed:j.clips?.filter(c=>c.stored).length||0,total:j.clips?.length||0,caption:j.caption,tier:j.tier,streamUid:j.streamUid||null,streamStatus:j.streamStatus||null,mediaUrl:j.state==='done'?j.finalUrl:null};
+}
+async function nxVideoR2Response(request,env,key) {
+  const bucket=nxVideoBucket(env);if(!bucket)return new Response('Stockage indisponible.',{status:503});
+  const range=request.headers.get('Range');
+  const obj=await bucket.get(key,range?{range:request.headers}:{});
+  if(!obj)return new Response('Média introuvable.',{status:404});
+  const h=new Headers({'Content-Type':obj.httpMetadata?.contentType||'video/mp4','Cache-Control':'private, no-store','Accept-Ranges':'bytes'});
+  if(obj.range&&typeof obj.range.offset==='number'){h.set('Content-Range','bytes '+obj.range.offset+'-'+(obj.range.offset+obj.range.length-1)+'/'+obj.size);h.set('Content-Length',String(obj.range.length));}
+  else h.set('Content-Length',String(obj.size));
+  return new Response(obj.body,{status:obj.range&&range?206:200,headers:h});
+}
+async function nxVideoRoute(request,env,path) {
+  try{
+    const url=new URL(request.url),op=path.split('/').pop();
+    if(op==='media'&&request.method==='GET'){
+      const id=url.searchParams.get('id');if(!nxVideoId(id))return new Response('Introuvable',{status:404});
+      const meta=await nxVideoGet(env,'studio_video_media:'+id);
+      if(!meta||meta.expires<Date.now())return new Response('Introuvable',{status:404});
+      return nxVideoR2Response(request,env,meta.key);
+    }
+    if(request.method!=='POST')return json({error:'Méthode non autorisée.'},405);
+    const multipart=op==='upload'||op==='finish';
+    const body=multipart?await request.formData():await request.json();
+    const get=k=>multipart?body.get(k):body[k];
+    const session=await getSessionOrNull(studioImageExtractToken(request,{token:get('token')}),env);
+    if(!session?.email)nxVideoErr('Session expirée.',401);
+    const email=session.email.toLowerCase();
+    if(!nxVideoBucket(env))nxVideoErr('Stockage vidéo momentanément indisponible.',503);
+    if(op==='upload'){
+      const file=get('file');if(!file||typeof file.arrayBuffer!=='function'||! /^(image|video|audio)\//.test(file.type)||file.size>20*1024*1024)nxVideoErr('Média invalide (maximum 20 Mo).');
+      const id=crypto.randomUUID(),key='studio-video/reference/'+id;
+      await nxVideoBucket(env).put(key,file.stream(),{httpMetadata:{contentType:file.type}});
+      await env.CASHFLOW_KV.put('studio_video_media:'+id,JSON.stringify({email,key,type:file.type.split('/')[0],expires:Date.now()+86400000}),{expirationTtl:86400});
+      return json({success:true,id});
+    }
+    if(op==='quote'){
+      const model=(await nxVideoCatalog(env)).find(m=>m.id===get('model')),p=model&&nxVideoOptions(model);
+      if(!p)nxVideoErr('Ce modèle n’est plus disponible.');
+      const duration=Number(get('duration')),resolution=String(get('resolution'));
+      if(!p.durations.includes(duration)||!p.resolutions.includes(resolution))nxVideoErr('Durée ou résolution non disponible.');
+      const refs=get('refs')||{},input_references=[],frame_images=[];
+      for(const t of ['image','video','audio']){
+        if(!refs[t]){if(p.requiredMedia.includes(t))nxVideoErr('Média requis manquant.');continue;}
+        if(!p.acceptedMedia.includes(t)||!nxVideoId(refs[t]))nxVideoErr('Média non compatible.');
+        const meta=await nxVideoGet(env,'studio_video_media:'+refs[t]);if(!meta||meta.email!==email||meta.type!==t||meta.expires<Date.now())nxVideoErr('Média invalide.');
+        const link=url.origin+'/api/video-seo/media?id='+refs[t];
+        if(t==='image'&&model.supported_frame_images?.includes('first_frame')&&!refs.audio&&!refs.video)frame_images.push({type:'image_url',image_url:{url:link},frame_type:'first_frame'});
+        else input_references.push({type:t+'_url',[t+'_url']:{url:link}});
+      }
+      const topic=studioImageSafeText(get('topic'),300),city=studioImageSafeText(get('city'),100),cta=studioImageSafeText(get('cta'),200);
+      if(!topic||!city)nxVideoErr('Sujet et ville requis.');
+      const audio=p.tier==='premium', rate=nxVideoRate(model,resolution,audio);
+      if(rate===null)nxVideoErr('Configuration indisponible.');
+      const id=crypto.randomUUID(), parts=p.plans[duration];
+      const sku=model.pricing_skus||{};
+      const cost=parts.reduce((sum,n)=>sum+Math.max(rate*n+(refs.image?Number(sku.cents_per_image_input||0)/100:0),Number(sku.minimum_cents_per_generation||0)/100),0);
+      const credits=Math.max(p.baseCredits,Math.ceil(cost/STUDIO_IMAGE_CREDIT_VALUE_USD-1e-9));
+      const caption=[topic,city,cta].filter(Boolean);
+      const clips=parts.map((seconds,index)=>({index,payload:{model:p.id,prompt:'Vidéo publicitaire locale verticale, '+studioImageSafeText(get('tone'),100)+'. Service : '+topic+'. Ville : '+city+'. Appel à l’action : '+cta+'. Séquence '+(index+1)+'/'+parts.length+'. '+(audio?'Narration naturelle en français canadien et accompagnement musical original discret.':'Vidéo entièrement muette. Aucun son ni voix.')+' Pas de texte incrusté par le modèle.',duration:seconds,resolution,aspect_ratio:'9:16',task:'generate',...(p.audio||!audio?{generate_audio:audio}:{}),...(frame_images.length?{frame_images}:{}),...(input_references.length?{input_references}:{})}}));
+      const j={id,email,state:'quote',expires:Date.now()+600000,credits,duration,tier:p.tier,caption,clips};
+      await nxVideoSave(env,j);return json({...nxVideoPublic(j),balance:(await studioImageReadWallet(env,email)).balance});
+    }
+    const id=get('id');if(!nxVideoId(id))nxVideoErr('Tâche invalide.');
+    return await nxVideoLock('job:'+id,async()=>{
+      const j=await nxVideoGet(env,nxVideoKey(id));if(!j||j.email!==email)nxVideoErr('Tâche introuvable.',404);
+      if(op==='generate'){
+        if(j.state==='quote'){
+          if(j.expires<Date.now())nxVideoErr('Confirmation expirée. Recalculez le prix.');
+          await nxVideoWalletChange(env,j);j.state='running';j.started=Date.now();await nxVideoSave(env,j);
+        }
+        if(j.state==='running')await nxVideoAdvance(env,j);
+        return json(nxVideoPublic(j));
+      }
+      if(op==='status'){if(j.state==='running'&&Date.now()-j.started<23*3600000)await nxVideoAdvance(env,j);return json(nxVideoPublic(j));}
+      if(op==='stream'){
+        if(j.state!=='done'||!j.streamUid)return json({success:true,ready:false});
+        const account=env.CLOUDFLARE_ACCOUNT_ID||env.CF_ACCOUNT_ID,token=env.CLOUDFLARE_STREAM_TOKEN||env.CF_STREAM_TOKEN||env.CLOUDFLARE_API_TOKEN;
+        if(!account||!token)return json({success:true,ready:false});
+        const base='https://api.cloudflare.com/client/v4/accounts/'+encodeURIComponent(account)+'/stream/'+encodeURIComponent(j.streamUid);
+        const auth={Authorization:'Bearer '+token};
+        const r=await fetch(base,{headers:auth});const d=await r.json();
+        if(!r.ok||!d.result?.readyToStream)return json({success:true,ready:false});
+        const playback=new URL(d.result.playback.hls);
+        if(!/^customer-[a-z0-9]+\.cloudflarestream\.com$/i.test(playback.hostname))return json({success:true,ready:false});
+        const t=await fetch(base+'/token',{method:'POST',headers:auth});const td=await t.json();
+        if(!t.ok||!td.result?.token)return json({success:true,ready:false});
+        return json({success:true,ready:true,iframe:playback.origin+'/'+encodeURIComponent(td.result.token)+'/iframe'});
+      }
+      if(op==='clip'){
+        const i=Number(get('index'));if(!j.clips[i]?.stored)nxVideoErr('Séquence indisponible.',404);
+        return nxVideoR2Response(request,env,'studio-video/'+j.id+'/clip-'+i+'.mp4');
+      }
+      if(op==='finish'){
+        if(j.state==='done')return json(nxVideoPublic(j));
+        if(j.state!=='render')nxVideoErr('Les séquences ne sont pas encore prêtes.');
+        const file=get('file');if(!file||file.type!=='video/mp4'||file.size>95*1024*1024||file.size<12)nxVideoErr('Fichier MP4 invalide.');
+        const k='studio-video/'+j.id+'/final.mp4';
+        await nxVideoBucket(env).put(k,file.stream(),{httpMetadata:{contentType:'video/mp4'}});
+        const capability=crypto.randomUUID();
+        await env.CASHFLOW_KV.put('studio_video_media:'+capability,JSON.stringify({email,key:k,type:'video',expires:Date.now()+7*86400000}),{expirationTtl:604800});
+        j.finalUrl=url.origin+'/api/video-seo/media?id='+capability;j.state='done';
+        await nxVideoSave(env,j);
+        // Stream encode le MP4 final, jamais les fragments. L'archive reste privée dans R2.
+        const account=env.CLOUDFLARE_ACCOUNT_ID||env.CF_ACCOUNT_ID,token=env.CLOUDFLARE_STREAM_TOKEN||env.CF_STREAM_TOKEN||env.CLOUDFLARE_API_TOKEN;
+        if(account&&token){
+          try{
+            const r=await fetch('https://api.cloudflare.com/client/v4/accounts/'+encodeURIComponent(account)+'/stream/copy',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({url:j.finalUrl,requireSignedURLs:true,meta:{name:'NyXia SEO '+j.id}})});
+            const d=await r.json();if(r.ok&&d.result?.uid){j.streamUid=d.result.uid;j.streamStatus='encoding';}else j.streamStatus='unavailable';
+          }catch(_){j.streamStatus='unavailable';}
+        }else j.streamStatus='not_configured';
+        await nxVideoSave(env,j);return json(nxVideoPublic(j));
+      }
+      nxVideoErr('Action inconnue.',404);
+    });
+  }catch(e){return json({error:e.status?e.message:'Service vidéo momentanément indisponible. Réessayez la même tâche.'},e.status||502);}
 }
