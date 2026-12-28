@@ -1076,7 +1076,7 @@
       var response=await fetch('/api/video-seo/'+op,options);
       if(binary&&response.ok)return response.blob();
       var result=await response.json();
-      if(!response.ok||!result.success)throw new Error(result.error||'Le service vidéo est indisponible.');
+      if(!response.ok||!result.success){var e=new Error(result.error||'Le service vidéo est indisponible.');e.httpStatus=response.status;throw e;}
       return result;
     }
     function videoStatus(message,detail,completed,total){
@@ -1180,10 +1180,16 @@
     }
     async function videoContinue(job,voice,music,context){
       activeVideoJob=job.id;sessionStorage.setItem('nyxia_video_job',job.id);
+      var consecutiveErrors=0;
       while(job.state==='running'){
         videoStatus('Génération en cours', 'Création de vos séquences vidéo. Laissez cette page ouverte. '+job.completed+' séquence(s) terminée(s) sur '+job.total+'.',job.completed,job.total);
         await new Promise(function(r){setTimeout(r,5000);});
-        job=await videoApi('status',{id:job.id});
+        try{job=await videoApi('status',{id:job.id});consecutiveErrors=0;}
+        catch(e){
+          if(++consecutiveErrors>=4 || (e.httpStatus&&e.httpStatus!==503&&e.httpStatus!==502&&e.httpStatus!==429))throw e;
+          videoStatus('Reconnexion au suivi','La même vidéo reste en attente. Nouvelle vérification automatique ('+consecutiveErrors+'/3).');
+          await new Promise(function(r){setTimeout(r,5000*consecutiveErrors);});
+        }
       }
       if(job.state==='failed'){sessionStorage.removeItem('nyxia_video_job');activeVideoJob='';await refreshCredits();throw new Error('La génération a échoué. Les crédits ont été restitués.');}
       if(job.state==='render'){

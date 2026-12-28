@@ -4295,6 +4295,34 @@ async function nxVideoWalletChange(env,j,refund=false) {
 async function nxVideoFail(env,j) {
   await nxVideoWalletChange(env,j,true);j.state='failed';await nxVideoSave(env,j);
 }
+// Ne pas bloquer les redirections régionales valides d'OpenRouter.
+// Le jeton n'est envoyé qu'aux origines OpenRouter autorisées.
+function nxVideoOpenRouterUrl(raw,base) {
+  const u=new URL(raw,base);
+  if(u.protocol!=='https:'||u.username||u.password||u.port||!['openrouter.ai','us.openrouter.ai','eu.openrouter.ai','www.openrouter.ai','api.openrouter.ai'].includes(u.hostname))
+    throw new Error('Origine OpenRouter non autorisée.');
+  return u;
+}
+async function nxVideoPoll(raw,key) {
+  let u=nxVideoOpenRouterUrl(raw);
+  for(let i=0;i<5;i++){
+    const r=await fetch(u.href,{method:'GET',headers:{Authorization:'Bearer '+key,Accept:'application/json'},redirect:'manual'});
+    if([301,302,303,307,308].includes(r.status)){
+      const location=r.headers.get('Location');
+      if(!location)throw new Error('Redirection de suivi sans destination.');
+      u=nxVideoOpenRouterUrl(location,u.href);continue;
+    }
+    if(!r.ok){
+      console.warn('Studio vidéo - suivi OpenRouter',{status:r.status,origin:u.hostname});
+      if(r.status===401||r.status===403)nxVideoErr('Accès au suivi vidéo refusé par le fournisseur ('+r.status+'). La tâche existante est conservée.',502);
+      if(r.status===404||r.status===410)nxVideoErr('Le fournisseur ne retrouve pas cette tâche ('+r.status+'). Aucune nouvelle génération n’a été envoyée.',502);
+      if(r.status===429||r.status>=500)nxVideoErr('Suivi du fournisseur momentanément indisponible ('+r.status+').',503);
+      nxVideoErr('Réponse de suivi indisponible ('+r.status+').',502);
+    }
+    try{return await r.json();}catch(_){throw new Error('La réponse de suivi n’est pas au format JSON.');}
+  }
+  throw new Error('Trop de redirections du suivi.');
+}
 async function nxVideoAdvance(env,j) {
   if(j.state!=='running')return;
   let stage='Démarrage de la génération';
@@ -4308,13 +4336,11 @@ async function nxVideoAdvance(env,j) {
     if(!r.ok){if(r.status>=400&&r.status<500&&![409,429].includes(r.status))await nxVideoFail(env,j);return;}
     const d=await r.json();if(!d.id)return;
     clip.id=d.id;
-    try{const u=new URL(d.polling_url);if(u.protocol==='https:' && /(^|\.)openrouter\.ai$/.test(u.hostname))clip.pollingUrl=u.href;}catch(_){}
+    try{clip.pollingUrl=nxVideoOpenRouterUrl(d.polling_url).href;}catch(_){}
     await nxVideoSave(env,j);return;
   }
   stage='Vérification de la génération';
-  const r=await fetch(clip.pollingUrl||'https://openrouter.ai/api/v1/videos/'+encodeURIComponent(clip.id),{headers,redirect:'error'});
-  if(!r.ok)return;
-  const d=await r.json();
+  const d=await nxVideoPoll(clip.pollingUrl||'https://openrouter.ai/api/v1/videos/'+encodeURIComponent(clip.id),key);
   if(['failed','cancelled','canceled','error','expired'].includes(d.status)){await nxVideoFail(env,j);return;}
   if(!['completed','succeeded'].includes(d.status))return;
   stage='Récupération de la séquence';
@@ -4324,12 +4350,19 @@ async function nxVideoAdvance(env,j) {
   const target=new URL(u);
   if(target.protocol!=='https:')return;
   if(!signed&&!/(^|\.)openrouter\.ai$/.test(target.hostname))return;
-  let v=await fetch(target.href,{headers:signed?{}:{Authorization:'Bearer '+key},redirect:'manual'});
-  if([301,302,303,307,308].includes(v.status)){
-    const next=new URL(v.headers.get('Location'),target);if(next.protocol!=='https:')return;
-    v=await fetch(next.href,{redirect:'error'});
+  let v,download=target;
+  for(let i=0;i<5;i++){
+    let authorized=false;
+    if(!signed){try{nxVideoOpenRouterUrl(download.href);authorized=true;}catch(_){}}
+    v=await fetch(download.href,{headers:authorized?{Authorization:'Bearer '+key}:{},redirect:'manual'});
+    if(![301,302,303,307,308].includes(v.status))break;
+    const location=v.headers.get('Location');
+    if(!location)throw new Error('Redirection de téléchargement sans destination.');
+    if(v.body)await v.body.cancel();
+    download=new URL(location,download);
+    if(download.protocol!=='https:'||download.username||download.password)throw new Error('Destination vidéo non autorisée.');
   }
-  if(!v.ok||!v.body)return;
+  if(!v?.ok||!v.body)nxVideoErr('Téléchargement de la séquence indisponible ('+(v?.status||0)+').',503);
   stage='Enregistrement de la séquence';
   // R2 exige une taille connue pour les flux. Un téléchargement de séquence
   // peut être chunked : écrire les octets plutôt que le flux distant.
